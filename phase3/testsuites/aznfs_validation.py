@@ -392,7 +392,8 @@ class AzNfsValidation(TestSuite):
             timeout=_INSTALL_TIMEOUT,
         )
         result.assert_exit_code(
-            0, f"[Tier 2: install] aznfs install command failed:\n{result.stdout}"
+            0, "[Tier 2: install] aznfs install command failed",
+            include_output=True,
         )
 
     def _prepare_package_manager(self, node: RemoteNode) -> None:
@@ -459,7 +460,10 @@ class AzNfsValidation(TestSuite):
             # Signature/digest verification (now that the MS key is trusted).
             sig = node.execute(f"rpm -K {package_path}", sudo=True, shell=True)
             log.info(f"rpm -K output: {sig.stdout.strip()}")
-            sig.assert_exit_code(0, "[Tier 1: artifact] rpm signature/digest check failed")
+            sig.assert_exit_code(
+                0, "[Tier 1: artifact] rpm signature/digest check failed",
+                include_output=True,
+            )
             # Metadata.
             info = node.execute(f"rpm -qpi {package_path}", sudo=True, shell=True)
             assert_that(info.stdout.lower()).described_as(
