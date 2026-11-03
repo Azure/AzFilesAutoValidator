@@ -237,7 +237,7 @@ def _table_html(title: str, columns: List[Tuple[str, str]], rows: List[Dict[str,
             bg = "#ffffff" if i % 2 == 0 else "#f6f8fa"
             cells = "".join(
                 "<td style='padding:6px 10px;border-top:1px solid #e1e4e8;"
-                f"word-break:break-all'>{_html.escape(str(r.get(k, '') or ''))}</td>"
+                f"word-break:break-all;white-space:pre-wrap'>{_html.escape(str(r.get(k, '') or ''))}</td>"
                 for k, _ in columns
             )
             body += f"<tr style='background:{bg}'>{cells}</tr>"
@@ -339,7 +339,7 @@ def _send_summary(
         )
 
     plain = (
-        f"Phase 3 validated {processed} distro(s) with LISA.\n\n"
+        f"Phase 3 attempted validation of {processed} distro/architecture combination(s) with LISA.\n\n"
         f"a) Validation successful (known_supported) ({len(supported)}):\n"
         f"{_plain(supported, ['label', 'arch'])}\n\n"
         f"b) Validation fails (kept in known_unsupported) ({len(unsupported)}):\n"
@@ -354,7 +354,8 @@ def _send_summary(
 
     html_body = (
         "<div style='font-family:Segoe UI,sans-serif;color:#24292e'>"
-        f"<p style='font-size:14px'>Phase 3 validated <b>{processed}</b> distro(s) with LISA &mdash; "
+        f"<p style='font-size:14px'>Phase 3 attempted validation of <b>{processed}</b> "
+        "distro/architecture combination(s) with LISA &mdash; "
         f"<b>{len(supported)}</b> supported, <b>{len(unsupported)}</b> unsupported, "
         f"<b>{len(regressions)}</b> regressed, <b>{len(infra_errors)}</b> untestable.</p>"
         + _table_html(
@@ -596,4 +597,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
