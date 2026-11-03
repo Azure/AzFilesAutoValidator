@@ -59,7 +59,7 @@ from lisa.sut_orchestrator.azure.features import Nfs
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.testsuite import TestResult
 from lisa.tools import Service, Wget
-from lisa.util import constants
+from lisa.util import LisaException, constants
 
 # =============================================================================
 # Module-level configuration (AzNFS-specific names; confirm with team)
@@ -91,6 +91,10 @@ _MOUNT_RETRY_DELAY = 30
 # refresh (holding the apt lists lock), so retry apt-get update to ride it out.
 _APT_UPDATE_RETRIES = 5
 _APT_RETRY_DELAY = 20
+
+_BOOT_TIMEOUT = 900
+_PACKAGE_WAIT_RETRIES = 30
+_PACKAGE_RETRY_DELAY = 10
 
 # Package install can be slow on a freshly booted VM: it may wait for the
 # distro's boot-time package-manager lock to release, then refresh repo
@@ -154,6 +158,7 @@ class AzNfsValidation(TestSuite):
     ) -> None:
         _, node = self._get_node(result)
         self._check_supported_distro(node)
+        self._prepare_package_manager(node)
 
         # --- Tier 1: artifact integrity (only possible when we have the file) ---
         if self._package_url:
@@ -208,6 +213,7 @@ class AzNfsValidation(TestSuite):
         environment, node = self._get_node(result)
         assert isinstance(environment.platform, AzurePlatform)
         self._check_supported_distro(node)
+        self._prepare_package_manager(node)
         self._install_aznfs(node, log)
         self._verify_footprint(node, log)
 
@@ -251,6 +257,7 @@ class AzNfsValidation(TestSuite):
         environment, node = self._get_node(result)
         assert isinstance(environment.platform, AzurePlatform)
         self._check_supported_distro(node)
+        self._prepare_package_manager(node)
         self._install_aznfs(node, log)
         self._verify_footprint(node, log)
 
@@ -322,27 +329,21 @@ class AzNfsValidation(TestSuite):
     ) -> None:
         """Install a downloaded .rpm/.deb file, resolving dependencies.
 
-        signed=False skips GPG checks for the local file; the artifact
-        signature was already verified in Tier 1. reinstall=True re-installs the
+        Each test prepares repositories and signing keys before reaching this
+        helper. reinstall=True re-installs the
         already-installed package (the Tier 2 idempotency step): a plain install
         of the same version is a no-op that yum exits non-zero on
         ("Nothing to do"), so the reinstall form is used instead.
         """
-        self._prepare_package_manager(node)
-        self._install_target(node, package_path, signed=False, reinstall=reinstall)
+        self._install_target(node, package_path, reinstall=reinstall)
         log.info(f"Installed aznfs from {package_path}")
 
     def _install_from_pmc(self, node: RemoteNode, reinstall: bool = False) -> None:
-        """Fallback path: add the PMC repo and install aznfs by name."""
-        self._prepare_package_manager(node)
-        if self._pmc_repo:
-            # add_repository's exact signature varies by distro family; the
-            # repo string itself differs per distro (ubuntu/rhel/sles paths).
-            node.os.add_repository(repo=self._pmc_repo)
-        self._install_target(node, AZNFS_PACKAGE_NAME, signed=True, reinstall=reinstall)
+        """Fallback path: install by name from the prepared PMC repo."""
+        self._install_target(node, AZNFS_PACKAGE_NAME, reinstall=reinstall)
 
     def _install_target(
-        self, node: RemoteNode, target: str, signed: bool,
+        self, node: RemoteNode, target: str,
         reinstall: bool = False,
     ) -> None:
         """Install an aznfs package (local file path or repo package name).
@@ -376,59 +377,131 @@ class AzNfsValidation(TestSuite):
             flag = "--reinstall " if reinstall else ""
             command = f"apt-get install -y {flag}{target}"
         elif isinstance(node.os, Suse):
-            unsigned = "" if signed else "--allow-unsigned-rpm "
             # --force makes zypper reinstall the same version.
             force = "--force " if reinstall else ""
-            command = f"zypper --non-interactive install {force}{unsigned}{target}"
+            command = f"zypper --non-interactive install {force}{target}"
         else:  # Redhat / CBLMariner (dnf/yum family)
-            unsigned = "" if signed else " --nogpgcheck"
             verb = "reinstall" if reinstall else "install"
-            command = f"yum {verb} -y {target}{unsigned}"
-        result = node.execute(
-            command,
-            sudo=True,
-            shell=True,
-            update_envs=envs,
-            timeout=_INSTALL_TIMEOUT,
-        )
+            command = f"yum {verb} -y {target}"
+        for attempt in range(1, _PACKAGE_WAIT_RETRIES + 1):
+            result = node.execute(
+                command,
+                sudo=True,
+                shell=True,
+                update_envs=envs,
+                timeout=_INSTALL_TIMEOUT,
+            )
+            output = f"{result.stdout}\n{result.stderr}".lower()
+            locked = (
+                isinstance(node.os, Suse) and result.exit_code == 7
+            ) or (
+                isinstance(node.os, Debian) and result.exit_code == 100
+                and any(message in output for message in (
+                    "could not get lock",
+                    "unable to acquire the dpkg frontend lock",
+                    "unable to lock the administration directory",
+                    "unable to lock directory",
+                ))
+            )
+            if not locked:
+                break
+            # A background updater can take a lock after the readiness check.
+            if attempt < _PACKAGE_WAIT_RETRIES:
+                time.sleep(_PACKAGE_RETRY_DELAY)
+        if locked:
+            result.assert_exit_code(
+                0, "[Environment preparation] environment failed: package manager remained locked",
+                include_output=True,
+            )
         result.assert_exit_code(
             0, f"[Tier 2: install] aznfs install command failed:\n{result.stdout}"
         )
 
     def _prepare_package_manager(self, node: RemoteNode) -> None:
-        """Refresh package metadata before installing aznfs.
+        """Prepare each fresh VM before artifact checks or installation."""
+        try:
+            boot = node.execute(
+                "if command -v cloud-init >/dev/null 2>&1; then "
+                "cloud-init status --wait; else "
+                "echo 'cloud-init is not installed; checking package manager directly'; fi",
+                sudo=True,
+                shell=True,
+                timeout=_BOOT_TIMEOUT,
+            )
+            boot.assert_exit_code(0, "cloud-init did not finish successfully", include_output=True)
+            self._wait_package_manager(node)
 
-        RHEL: some marketplace images ship an out-of-date ``rhui-azure-*``
-        client whose Azure RHUI repos reject metadata with HTTP 400, breaking
-        dependency resolution. ``handle_rhui_issue()`` updates the client and
-        ``yum clean all`` drops stale cached metadata.
+            if not self._package_url and self._pmc_repo:
+                node.os.add_repository(repo=self._pmc_repo)
 
-        Debian/Ubuntu: the aznfs ``.deb`` declares ``Depends: stunnel4``, which
-        apt can only resolve once the package lists are populated. A freshly
-        booted Azure VM's lists are stale/empty (cloud-init's first refresh may
-        not have finished), so ``apt-get install`` of the local file fails with
-        "stunnel4 ... not installable". Refresh the lists first, retrying to
-        ride out the boot-time apt-lists lock held by cloud-init.
-
-        No-op on other distros.
-        """
-        if isinstance(node.os, Redhat):
-            node.os.handle_rhui_issue()
-            node.execute("yum clean all", sudo=True, shell=True, timeout=120)
-        elif isinstance(node.os, Debian):
-            envs = {"DEBIAN_FRONTEND": "noninteractive"}
-            for attempt in range(1, _APT_UPDATE_RETRIES + 1):
-                result = node.execute(
-                    "apt-get update -y",
+            if isinstance(node.os, Redhat):
+                node.os.handle_rhui_issue()
+                clean = node.execute("yum clean all", sudo=True, shell=True, timeout=120)
+                clean.assert_exit_code(0, "yum clean all failed", include_output=True)
+            elif isinstance(node.os, Debian):
+                envs = {"DEBIAN_FRONTEND": "noninteractive"}
+                for attempt in range(1, _APT_UPDATE_RETRIES + 1):
+                    result = node.execute(
+                        "apt-get update -y",
+                        sudo=True,
+                        shell=True,
+                        update_envs=envs,
+                        timeout=120,
+                    )
+                    if result.exit_code == 0:
+                        break
+                    if attempt < _APT_UPDATE_RETRIES:
+                        time.sleep(_APT_RETRY_DELAY)
+                result.assert_exit_code(
+                    0, "apt-get update failed after retries", include_output=True,
+                )
+            elif isinstance(node.os, Suse):
+                refresh = node.execute(
+                    "zypper --non-interactive refresh",
                     sudo=True,
                     shell=True,
-                    update_envs=envs,
-                    timeout=600,
+                    timeout=120,
                 )
-                if result.exit_code == 0:
-                    break
-                if attempt < _APT_UPDATE_RETRIES:
-                    time.sleep(_APT_RETRY_DELAY)
+                refresh.assert_exit_code(0, "zypper refresh failed", include_output=True)
+
+            if not isinstance(node.os, Debian):
+                result = node.execute(
+                    "rpm --import https://packages.microsoft.com/keys/microsoft.asc",
+                    sudo=True,
+                    shell=True,
+                    timeout=120,
+                )
+                result.assert_exit_code(
+                    0, "Microsoft signing-key import failed", include_output=True,
+                )
+        except (LisaException, AssertionError) as error:
+            # Older drivers recognize "environment failed", not the preparation tag.
+            raise LisaException(
+                f"[Environment preparation] environment failed: {error}"
+            ) from error
+
+    def _wait_package_manager(self, node: RemoteNode) -> None:
+        if isinstance(node.os, Debian):
+            processes = "[a]pt(-get|\\.systemd\\.daily)?|[d]pkg|[u]nattended-upgrades?"
+        elif isinstance(node.os, Suse):
+            processes = "[z]ypper|[r]egistercloudguest"
+        else:
+            return
+        # Bracketed initials prevent pgrep from matching its own shell command.
+        command = f"pgrep -a -f '(^|/)({processes})([[:space:]]|$)'"
+        for attempt in range(1, _PACKAGE_WAIT_RETRIES + 1):
+            active = node.execute(command, sudo=True, shell=True, timeout=10)
+            active.assert_exit_code(
+                [0, 1], "could not check package-manager activity", include_output=True,
+            )
+            if active.exit_code == 1:
+                return
+            if attempt < _PACKAGE_WAIT_RETRIES:
+                time.sleep(_PACKAGE_RETRY_DELAY)
+        raise LisaException(
+            f"package-manager activity did not settle after {_PACKAGE_WAIT_RETRIES} checks:\n"
+            f"{active.stdout}\n{active.stderr}"
+        )
 
     # -------------------------------------------------------------------------
     # Helpers - Tier 1 (artifact) and Tier 3 (footprint)
@@ -444,19 +517,7 @@ class AzNfsValidation(TestSuite):
                 "[Tier 1: artifact] package metadata should mention aznfs"
             ).contains(AZNFS_PACKAGE_NAME)
         else:
-            # Import the Microsoft signing key first so rpm can VERIFY the
-            # package signature. Without it, `rpm -K` reports
-            # "NOT OK (MISSING KEYS: ... be1229cf)" and exits 1 - a false
-            # failure, since the artifact is fine and just the key is absent on
-            # a freshly provisioned VM. With the key imported, `rpm -K` actually
-            # checks the RSA/GPG signature.
-            node.execute(
-                "rpm --import https://packages.microsoft.com/keys/microsoft.asc",
-                sudo=True,
-                shell=True,
-                timeout=120,
-            )
-            # Signature/digest verification (now that the MS key is trusted).
+            # Shared preparation imported the Microsoft key on this VM.
             sig = node.execute(f"rpm -K {package_path}", sudo=True, shell=True)
             log.info(f"rpm -K output: {sig.stdout.strip()}")
             sig.assert_exit_code(0, "[Tier 1: artifact] rpm signature/digest check failed")
