@@ -108,6 +108,27 @@ per distro via the runbook's `marketplace_image`.
 | `verify_aznfs_nfs_functional` | 4 (EIT off + on) | Yes |
 | `verify_aznfs_resilience` | 5 | Yes |
 
+Each case prepares its own VM before artifact checks or installation:
+
+- Wait for cloud-init (when installed), with a 900-second timeout.
+- Poll Debian/Ubuntu package-manager processes or SLES registration/zypper
+  processes up to 30 times, with 10 seconds between checks. No process is killed
+  and no lock file is deleted.
+- Refresh apt metadata (up to five attempts) or SLES repositories, and retain
+  the existing RHEL RHUI repair. Exhausted retries stop the test.
+- Import the Microsoft signing key on every RPM VM and check the import result.
+  RPM installation no longer passes signature-bypass flags, including in the
+  functional and resilience cases that do not execute Tier 1.
+- Retry explicit apt/zypper lock contention if a background updater starts
+  after preparation. Exhausted lock retries are environment failures; dependency
+  conflicts, signature failures and other install errors remain package failures.
+
+Preparation failures are tagged `[Environment preparation] environment failed`
+so the driver records no package verdict and leaves the combination retryable.
+Package-test failures after preparation still follow the normal verdict rules.
+Previously recorded false verdicts are not automatically cleared: explicitly
+revalidate the affected image/package combinations after deploying the fix.
+
 ## What each tier failure blames
 
 | Tier fails | Likely culprit |
