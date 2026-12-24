@@ -56,16 +56,17 @@ and cache `marketplace.db` between runs under the key prefix `marketplace-db-v2-
 
 | | |
 |---|---|
-| Triggers | `schedule` cron `30 03 * * *` (**03:30 UTC daily** = 09:00 IST) **+** `workflow_dispatch` |
+| Triggers | Daily dispatch at **18:31 UTC** by the [daily trigger](#daily-trigger-systemd-timer--github-app) **+** manual `workflow_dispatch` |
 | Manual input | `emit_backlog` (boolean, default `false`) — one-time backlog feed (see below) |
 | Runs | `python scan_marketplace.py` (from `scripts/`) |
 | Artifact | `marketplace-scan-<run_number>` → `output/needs_validation.json` (30-day retention) |
 | Run summary | The cut-down distro list (one row per OS release, with SKU counts) is written to the Actions **Summary** tab on every run |
 
-> The cron is deliberately **off the hour and not at midnight**. GitHub's
-> `schedule` trigger is best-effort and frequently delays or drops runs queued at
-> `:00` (and `00:00 UTC` worst of all), so an odd minute on an off-peak hour fires
-> far more reliably.
+> There is **no GitHub `schedule` trigger**. A GitHub cron runs as whoever last
+> edited it, so it stopped every scheduled run when that account could no longer
+> run Actions. The scan and the chain watchdog (06:31 UTC) are dispatched by a
+> systemd timer on `vmscan` as a GitHub App instead, so they do not depend on
+> any person's account.
 
 **One-time backlog feed (`EMIT_BACKLOG`).** Normally `needs_validation.json`
 carries only the new/updated **delta**, so distros already cached as `unknown`
@@ -136,7 +137,7 @@ validation. Designed to run unattended every day.
 ### Runtime architecture
 
 ```
-GitHub Actions cron (03:30 UTC daily)  +  manual "Run workflow"
+systemd timer on vmscan (18:31 UTC daily, as the GitHub App)  +  manual "Run workflow"
         |
         v
 Self-hosted runner agent on Azure VM "vmscan"   <- label: azure-vm-marketplace
@@ -159,8 +160,9 @@ Key properties:
 - **No secrets on disk and no service principals.** The VM has a user-assigned
   Managed Identity (`miscan`) attached. Both Azure SDK calls and the ACS email
   send pick up the MI token from IMDS.
-- **One trigger.** GitHub Actions cron — not systemd. The actions-runner agent
-  on `vmscan` polls GitHub and runs the job locally on the VM.
+- **One trigger.** A systemd timer on `vmscan` dispatches the workflow as a
+  GitHub App, signed by Key Vault through the VM's managed identity. The
+  actions-runner agent on `vmscan` polls GitHub and runs the job locally on the VM.
 - **One email per run.** `notifier.py` runs inside `scan_marketplace.py`, so
   the email is sent before the workflow ends. There is no separate SMTP step.
 
@@ -170,21 +172,24 @@ Key properties:
 |---|---|
 | Region | `eastus` |
 | Publishers | `Canonical`, `RedHat`, `SUSE`, `Debian`, `MicrosoftCBLMariner`, `MicrosoftAzureLinux` (Azure Linux 4), `resf` (Rocky) |
-| Frequency | Daily, 03:30 UTC (plus manual dispatch) |
+| Frequency | Daily, 18:31 UTC (plus manual dispatch) |
 | Recipients | `scripts/config.py` default list, overridable via the `NOTIFY_RECIPIENTS` repo variable |
 
 ## Repository layout
 
 ```
 .github/workflows/
-  scan-marketplace.yml     Phase 1 cron + manual dispatch (self-hosted runner)
+  scan-marketplace.yml     Phase 1, dispatched daily + manual (self-hosted runner)
   phase2-publish.yml       Phase 2, chained after Phase 1 (workflow_run)
   phase3-validate.yml      Phase 3, chained after Phase 2 (workflow_run)
+  chain-watchdog.yml       Daily hand-off check, dispatched daily + manual
+deploy/systemd/            Daily trigger: timers + dispatch service for vmscan
 db/schema.sql              Authoritative schema (lazy-migrated at runtime)
 scripts/                   Phase 1 + shared helpers
   config.py                Regions, publishers, paths, env wiring
   azure_client.py          SDK wrappers + architecture lookup
   db_manager.py            SQLite ops, dedup/classification, meta table
+  dispatch_workflows.py    Starts workflows as the GitHub App (daily trigger)
   notifier.py              ACS Email via Managed Identity (used by all phases)
   scan_marketplace.py      Phase 1 entry point
 src/phase2/                Phase 2 (PMC prod validation)
@@ -436,6 +441,50 @@ Required runner: a self-hosted runner registered to the repo with labels
 `self-hosted` and `azure-vm-marketplace` (every workflow targets that exact
 pair). The runner's host VM must have the user-assigned MI attached, and — for
 Phase 3 — the LISA engine (bootstrapped automatically by `phase3/setup_lisa.sh`).
+
+### Daily trigger (systemd timer + GitHub App)
+
+GitHub `schedule` runs always belong to the last person who edited the cron, so
+the daily runs are started from `vmscan` instead. Two timers run
+[`scripts/dispatch_workflows.py`](scripts/dispatch_workflows.py), which:
+
+1. gets a Key Vault token for `miscan` from IMDS,
+2. has Key Vault sign the GitHub App JWT (the private key never leaves Key Vault),
+3. exchanges it for an installation token limited to `actions: write` on this repo, and
+4. dispatches the workflow on `master`. The run's actor is the App (`<app>[bot]`).
+
+| Timer | Time (UTC) | Dispatches |
+|---|---|---|
+| `aznfs-scan.timer` | 18:31 | `scan-marketplace.yml` (Phase 2/3 follow via `workflow_run`) |
+| `aznfs-watchdog.timer` | 06:31 | `chain-watchdog.yml` |
+
+Both timers are `Persistent=true`, so a run missed while the VM was off starts at
+boot. A failed dispatch is retried every 10 minutes, up to 4 attempts.
+
+One-time setup:
+
+1. An org owner creates a GitHub App with no webhook and the **Actions: Read and
+   write** repository permission, installs it on this repository only, and notes
+   its client ID.
+2. Generate a private key for the App, import it into Key Vault as a **key**
+   (`az keyvault key import --vault-name <vault> --name aznfs-github-app --pem-file <file>.pem --ops sign`),
+   then delete the PEM file.
+3. Grant `miscan` the `Key Vault Crypto User` role on that key.
+4. On `vmscan`, from a checkout of `master`:
+
+   ```bash
+   sudo install -D -m 0644 scripts/dispatch_workflows.py /usr/local/lib/aznfs-dispatch/dispatch_workflows.py
+   sudo install -m 0644 deploy/systemd/aznfs-dispatch@.service deploy/systemd/aznfs-*.timer /etc/systemd/system/
+   sudo install -m 0644 deploy/systemd/aznfs-dispatch.env.example /etc/aznfs-dispatch.env
+   sudoedit /etc/aznfs-dispatch.env      # App client ID, versioned key ID, miscan client ID
+   sudo systemctl daemon-reload
+   sudo systemctl start aznfs-dispatch@chain-watchdog.yml.service   # smoke test
+   sudo systemctl enable --now aznfs-scan.timer aznfs-watchdog.timer
+   ```
+
+Check the smoke-test run in the Actions tab shows the App as its actor. Re-run the
+first `install` line after changing `dispatch_workflows.py`. Status and logs:
+`systemctl list-timers 'aznfs-*'` and `journalctl -u 'aznfs-dispatch@*'`.
 
 ## Logs
 

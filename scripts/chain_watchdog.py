@@ -10,12 +10,11 @@ the two hand-offs and e-mails once per detected gap:
   * Phase 1 succeeded but no Phase 2 run followed within GRACE.
   * Phase 2 succeeded but no Phase 3 run followed within GRACE.
 
-The first check covers the case the cron *itself* was dropped (GitHub scheduled
-runs are best-effort and can be delayed for hours or skipped entirely), so the
-whole pipeline silently produces nothing -- no scan, no hand-off, no e-mail.
-Note this watchdog is *also* a GitHub cron, so it cannot catch the case where
-its own schedule is dropped; a VM-side systemd timer is the fully-reliable
-backstop.
+The first check covers the case the daily dispatch never happened (for example
+the systemd timer on the runner VM failed), so the whole pipeline silently
+produces nothing -- no scan, no hand-off, no e-mail. This watchdog is started by
+the same kind of timer, so it cannot catch a fault that stops both timers;
+check `systemctl list-timers 'aznfs-*'` on the VM.
 
 It is read-only (GitHub API) and emits nothing when everything is intact.
 """
@@ -40,8 +39,8 @@ PHASE3 = "Phase 3 - Validate AzNFS with LISA"
 # How long after an upstream success we still expect the downstream to appear.
 GRACE_MIN = int(os.environ.get("CHAIN_GRACE_MIN", "120"))
 # How long the daily scan (Phase 1) may go without ANY run before we treat the
-# scheduled scan as missed. Default 26h = the 24h cadence + a 2h slack for a
-# late cron pickup, so a merely-late run does not false-alarm.
+# scheduled scan as missed. Default 26h = the 24h cadence + a 2h slack for
+# dispatch retries and runner queueing, so a merely-late run does not false-alarm.
 SCAN_STALE_MIN = int(os.environ.get("SCAN_STALE_MIN", str(26 * 60)))
 
 
@@ -87,8 +86,8 @@ def _check(up_name: str, down_name: str) -> str | None:
 def _check_scan_ran() -> str | None:
     """Alert if the scheduled daily scan (Phase 1) has not run at all recently.
 
-    The hand-off checks above only fire when Phase 1 *did* run; if GitHub drops
-    the scan's own cron, the last Phase 1 success is stale, Phase 2/3 already
+    The hand-off checks above only fire when Phase 1 *did* run; if the daily
+    dispatch never happens, the last Phase 1 success is stale, Phase 2/3 already
     followed it, and no gap is seen -- yet nothing fresh was produced. This
     looks at the most recent Phase 1 run of ANY conclusion/event: if even that
     is older than SCAN_STALE_MIN, the daily scan was missed.
@@ -101,8 +100,10 @@ def _check_scan_ran() -> str | None:
     age_min = (datetime.now(timezone.utc) - _ts(newest["createdAt"])).total_seconds() / 60
     if age_min > SCAN_STALE_MIN:
         return (f"{PHASE1!r} has not run for {age_min / 60:.1f}h "
-                f"(threshold {SCAN_STALE_MIN / 60:.0f}h). The daily scheduled "
-                f"scan appears to have been missed or dropped by GitHub.")
+                f"(threshold {SCAN_STALE_MIN / 60:.0f}h). The daily dispatch from "
+                f"the vmscan timer was missed; check "
+                f"`systemctl list-timers 'aznfs-*'` and "
+                f"`journalctl -u 'aznfs-dispatch@*'` on vmscan.")
     return None
 
 

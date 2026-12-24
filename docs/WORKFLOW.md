@@ -3,7 +3,7 @@
 ## End-to-End Flow
 
 1. **Start job**
-   - Triggered manually (`workflow_dispatch`) or by schedule (`cron`).
+   - Triggered manually or by the daily systemd timer on `vmscan` (both `workflow_dispatch`).
 
 2. **Restore DB state**
    - GitHub Actions restores `marketplace.db` cache if available.

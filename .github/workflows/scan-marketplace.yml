@@ -4,16 +4,11 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 on:
-  schedule:
-    # Daily at 18:30 UTC.
-    #
-    # NOTE: deliberately NOT on the hour and NOT at midnight. GitHub's
-    # `schedule` trigger is best-effort: at high-load times (every :00, and
-    # 00:00 UTC most of all) queued cron runs are frequently delayed by many
-    # minutes or dropped entirely. Picking an off-peak hour and an odd minute
-    # makes the daily run fire reliably. If you need it at a different time,
-    # keep the minute non-zero and avoid the top of popular hours.
-    - cron: "30 18 * * *"
+  # Daily at 18:31 UTC, dispatched as a GitHub App by a systemd timer on the
+  # runner VM (deploy/systemd/aznfs-scan.timer). There is no `schedule`
+  # trigger: a GitHub cron runs as whoever last edited it and stops when that
+  # account cannot run Actions. A dispatch with no inputs behaves exactly like
+  # the old scheduled run.
   workflow_dispatch:
     # Manual trigger from the GitHub Actions UI
     inputs:
