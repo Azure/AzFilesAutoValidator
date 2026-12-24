@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily chain watchdog dispatch
+
+[Timer]
+OnCalendar=*-*-* 06:31:00 UTC
+# Run at boot if the VM was off at the scheduled time.
+Persistent=true
+Unit=aznfs-dispatch@chain-watchdog.yml.service
+
+[Install]
+WantedBy=timers.target

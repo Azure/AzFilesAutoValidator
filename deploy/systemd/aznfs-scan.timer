@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Marketplace scan (Phase 1) dispatch
+
+[Timer]
+OnCalendar=*-*-* 18:31:00 UTC
+# Run at boot if the VM was off at the scheduled time.
+Persistent=true
+Unit=aznfs-dispatch@scan-marketplace.yml.service
+
+[Install]
+WantedBy=timers.target

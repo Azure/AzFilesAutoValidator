@@ -19,7 +19,7 @@ codebase. Paths are relative to the repo root.
 | Change what Phase 2 hands to Phase 3 | `src/phase2/orchestrator.py` | `_make_lisa_job()` |
 | Exclude some offers / distros | `scripts/config.py` | `EXCLUDED_OFFER_SUBSTRINGS`, `EXCLUDED_DISTRO_PREFIXES` |
 | Change e-mail recipients | repo variable `NOTIFY_RECIPIENTS` (fallback in `config.py`) | - |
-| Change the daily schedule | `.github/workflows/scan-marketplace.yml` | `cron` |
+| Change the daily schedule | `deploy/systemd/aznfs-scan.timer` (then reinstall on `vmscan`) | `OnCalendar` |
 | Change the DB schema / states | `db/schema.sql`, `scripts/db_manager.py` | - |
 
 ---
@@ -147,8 +147,10 @@ different matrix URL/parser for a different package.
 aznfs_version`). Add/rename fields here; Phase 3 (`run_phase3.py`) reads them.
 
 ### 9. Change the schedule / trigger
-`.github/workflows/scan-marketplace.yml` -> `on.schedule.cron` (kept off the hour
-and off midnight on purpose - GitHub's scheduler is best-effort). Phase 2/3 chain
+`deploy/systemd/aznfs-scan.timer` (Phase 1) and `aznfs-watchdog.timer` ->
+`OnCalendar`, then copy them to `/etc/systemd/system/` on `vmscan` and run
+`sudo systemctl daemon-reload`. Do not add a GitHub `schedule` trigger: it runs
+as whoever last edited the cron and stops with that account. Phase 2/3 chain
 off Phase 1 via `workflow_run`; each also has a manual `workflow_dispatch`.
 
 ### 10. Change e-mail recipients / content

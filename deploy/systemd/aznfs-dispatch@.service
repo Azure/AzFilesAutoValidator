@@ -1,0 +1,17 @@
+[Unit]
+Description=Dispatch the %i workflow as the AzNFS GitHub App
+Wants=network-online.target
+After=network-online.target
+# Retries below stop after 4 attempts in 2 hours.
+StartLimitIntervalSec=2h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/aznfs-dispatch.env
+ExecStart=/usr/bin/python3 /usr/local/lib/aznfs-dispatch/dispatch_workflows.py %i
+DynamicUser=yes
+# Retry transient GitHub, Key Vault, or IMDS failures, but not bad configuration (exit 2).
+Restart=on-failure
+RestartSec=10min
+RestartPreventExitStatus=2

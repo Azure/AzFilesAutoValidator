@@ -2,11 +2,14 @@ name: Chain watchdog - phase hand-off
 
 # Phase 2 fires on Phase 1's workflow_run; Phase 3 on Phase 2's. That event is
 # best-effort, so a dropped event silently skips the next phase and no e-mail is
-# sent. This watchdog runs hourly and e-mails when an upstream phase succeeded
+# sent. This watchdog runs daily and e-mails when an upstream phase succeeded
 # but the next did not start within CHAIN_GRACE_MIN. Assumes phases are healthy.
+#
+# There is no `schedule` trigger: a GitHub cron runs as whoever last edited it
+# and stops when that account cannot run Actions. A systemd timer on the runner
+# VM dispatches this workflow at 06:31 UTC as a GitHub App instead
+# (deploy/systemd/aznfs-watchdog.timer).
 on:
-  schedule:
-    - cron: "30 06 * * *"   # ~3h after the 03:30 scan; covers the full chain
   workflow_dispatch:
 
 # A permissions block replaces the defaults, so every scope must be listed:
