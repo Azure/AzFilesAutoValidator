@@ -67,6 +67,20 @@ and cache `marketplace.db` between runs under the key prefix `marketplace-db-v2-
 > `:00` (and `00:00 UTC` worst of all), so an odd minute on an off-peak hour fires
 > far more reliably.
 
+**Who the schedules run as.** GitHub starts each scheduled run as one stored
+account: whoever last changed the workflow's cron line or last enabled the
+workflow. Nothing in the YAML names it. If that account can no longer run
+Actions, every scheduled run ends in `startup_failure` (for example `Please
+verify your email address to run GitHub Actions workflows.`). The **Schedule
+owner reset** workflow (`schedule-owner.yml`) disables and re-enables `Scan
+Marketplace Images`, `Chain watchdog - phase hand-off` and itself with its
+`GITHUB_TOKEN`, which makes `github-actions[bot]` that account. Run it from the
+Actions tab once after it is merged and again **after any change to a cron
+line**; the next scheduled run's page should read *Triggered via schedule by
+github-actions[bot]*. Its weekly run re-enables any of them that GitHub turned
+off after 60 days without repository activity, and leaves a workflow someone
+disabled on purpose alone.
+
 **One-time backlog feed (`EMIT_BACKLOG`).** Normally `needs_validation.json`
 carries only the new/updated **delta**, so distros already cached as `unknown`
 never reach Phase 2/3. Setting the repo variable `EMIT_BACKLOG` (or ticking
@@ -180,6 +194,7 @@ Key properties:
   scan-marketplace.yml     Phase 1 cron + manual dispatch (self-hosted runner)
   phase2-publish.yml       Phase 2, chained after Phase 1 (workflow_run)
   phase3-validate.yml      Phase 3, chained after Phase 2 (workflow_run)
+  schedule-owner.yml       Makes github-actions[bot] the scheduled runs' account; weekly re-enable
 db/schema.sql              Authoritative schema (lazy-migrated at runtime)
 scripts/                   Phase 1 + shared helpers
   config.py                Regions, publishers, paths, env wiring

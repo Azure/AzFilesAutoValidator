@@ -1,0 +1,53 @@
+name: Schedule owner reset
+
+# GitHub starts every scheduled run as one stored account: whoever last changed
+# the workflow's cron line, or whoever last enabled the workflow. The account is
+# not written in any file. If it can no longer run Actions (for example its
+# e-mail is no longer verified), every scheduled run ends in startup_failure.
+#
+# Disabling and re-enabling a workflow with this run's GITHUB_TOKEN makes
+# github-actions[bot] the stored account, so the schedules no longer depend on
+# a person. Run this manually once after merging, and again after anyone edits
+# a cron line in one of the workflows listed below.
+#
+# The weekly run only re-enables a workflow GitHub turned off after 60 days
+# without repository activity. It never touches an active workflow, and neither
+# run touches one that someone disabled on purpose.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 05 * * 1"   # Mondays 05:17 UTC; off the hour on purpose
+
+permissions:
+  actions: write
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hand the schedules to github-actions[bot]
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // This workflow is last: disabling it does not cancel this run.
+            const workflows = ['scan-marketplace.yml', 'chain-watchdog.yml', 'schedule-owner.yml'];
+            const manual = context.eventName === 'workflow_dispatch';
+            for (const workflow_id of workflows) {
+              const params = { ...context.repo, workflow_id };
+              const { data: before } = await github.rest.actions.getWorkflow(params);
+              if (before.state === 'disabled_manually') {
+                core.warning(`${before.name} was disabled on purpose; left as it is.`);
+                continue;
+              }
+              if (manual && before.state === 'active') {
+                await github.rest.actions.disableWorkflow(params);
+              }
+              if (manual || before.state === 'disabled_inactivity') {
+                await github.rest.actions.enableWorkflow(params);
+              }
+              const { data: after } = await github.rest.actions.getWorkflow(params);
+              core.info(`${after.name}: ${before.state} -> ${after.state}`);
+              if (after.state !== 'active') {
+                core.setFailed(`${after.name} is ${after.state}`);
+              }
+            }
