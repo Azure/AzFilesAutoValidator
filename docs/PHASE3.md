@@ -110,6 +110,16 @@ per distro via the runbook's `marketplace_image`.
 
 ## What each tier failure blames
 
+Environment preparation is not a package tier. Failures tagged
+`[Environment preparation]` are infrastructure errors: no support/regression
+verdict is recorded, last-good package/image versions are preserved, and the
+combination remains eligible for retry. A genuine package-test failure still
+follows the verdict rules below.
+
+The summary counts attempted distro/architecture combinations, including those
+blocked by infrastructure. Failure reasons retain multiline JUnit messages and
+details; install and RPM verification assertions include stdout and stderr.
+
 | Tier fails | Likely culprit |
 |------------|----------------|
 | 1 | Bad package build/publish (Phase 2) |

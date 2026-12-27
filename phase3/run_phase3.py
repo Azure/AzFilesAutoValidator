@@ -149,12 +149,16 @@ def _parse_junit(xml_path: Path) -> Tuple[int, int, int, str]:
                 problem = case.find("error")
             if problem is None:
                 continue
-            raw = (problem.get("message") or problem.text or "").strip()
-            first = raw.splitlines()[0].strip() if raw else "failed"
-            if _TIER_RE.search(first):
-                reasons.append(first)  # already starts with "[Tier N: step] ..."
+            message = (problem.get("message") or "").strip()
+            detail = (problem.text or "").strip()
+            raw = message
+            if detail and detail not in message:
+                raw = detail if message in detail else f"{message}\n{detail}".strip()
+            raw = raw or "failed"
+            if _TIER_RE.search(raw):
+                reasons.append(raw)
             else:
-                reasons.append(f"{case.get('name') or 'case'}: {first}")
+                reasons.append(f"{case.get('name') or 'case'}: {raw}")
     return total, failed, skipped, "; ".join(reasons)
 
 
@@ -165,6 +169,7 @@ _INFRA_RE = re.compile(
     r"driver/infra error"
     r"|deployment failed"
     r"|environment failed"
+    r"|\[Environment preparation\]"
     r"|no available environment"
     r"|authorizationfailed"
     r"|httpresponseerror"
@@ -341,4 +346,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

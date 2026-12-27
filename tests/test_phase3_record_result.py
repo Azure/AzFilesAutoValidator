@@ -350,7 +350,7 @@ def test_parse_junit_extracts_tier_reason(tmp_path):
     )
     total, failed, skipped, reason = run_phase3._parse_junit(xml)
     assert (total, failed, skipped) == (3, 1, 0)
-    assert reason == "[Tier 4: mount] failed to mount src via aznfs"
+    assert reason == "[Tier 4: mount] failed to mount src via aznfs\ntrace"
 
 
 def test_parse_junit_clean_pass_has_no_reason(tmp_path):
@@ -362,6 +362,85 @@ def test_parse_junit_clean_pass_has_no_reason(tmp_path):
     )
     total, failed, skipped, reason = run_phase3._parse_junit(xml)
     assert (total, failed, skipped, reason) == (3, 0, 0, "")
+
+
+@pytest.mark.parametrize("as_attribute", [True, False])
+def test_parse_junit_preserves_multiline_command_diagnostics(tmp_path, as_attribute):
+    import xml.etree.ElementTree as ET
+
+    raw = (
+        "[Tier 2: install] aznfs install command failed\n"
+        "exit code: 100\nstdout:\nReading package lists...\n"
+        "stderr:\nE: Unable to acquire the dpkg frontend lock"
+    )
+    root = ET.Element("testsuite", tests="1", failures="1", skipped="0")
+    case = ET.SubElement(root, "testcase", name="install")
+    failure = ET.SubElement(case, "failure")
+    if as_attribute:
+        failure.set("message", raw)
+        failure.text = raw  # Some JUnit writers repeat the message in the body.
+    else:
+        failure.text = raw
+    xml = tmp_path / "lisa.junit.xml"
+    ET.ElementTree(root).write(xml)
+
+    assert run_phase3._parse_junit(xml) == (1, 1, 0, raw)
+
+
+@pytest.mark.parametrize("prior_state", ["pending_validation", "known_supported"])
+def test_preparation_failure_is_retryable_without_recording_a_regression(
+    tmp_path, monkeypatch, prior_state
+):
+    db = _make_db(tmp_path)
+    monkeypatch.setattr(record_result.config, "DB_PATH", str(db))
+    monkeypatch.setattr(record_result.config, "PHASE3_SCHEMA_PATH", "/nonexistent.sql")
+    key = dict(publisher="redhat", image="rhel", sku="9_5",
+               region="eastus", architecture="x86_64")
+    record_result._record_validation(
+        key, prior_state, last_validated_version="0.3.462",
+        last_validated_image_version="9.5.20240101",
+    )
+    xml = _junit(
+        tmp_path, tests=3, failures=1,
+        message="failed. AssertionError:&#10;[Environment preparation] "
+                "apt-get update failed&#10;stderr: repository unavailable",
+    )
+    monkeypatch.setattr(run_phase3, "_run_lisa", lambda *a, **k: xml)
+    job = record_result.LisaJob(
+        publisher="redhat", image="rhel", sku="9_5", version="9.5.20260201",
+        region="eastus", arch="x86_64", aznfs_version="0.3.463",
+    )
+
+    run_phase3._validate_one(job, "sub", 1)
+    state, reason = record_result.process_job(job)
+
+    assert state == "infra_error"
+    assert "repository unavailable" in reason
+    with sqlite3.connect(str(db)) as conn:
+        row = conn.execute(
+            "SELECT validated, last_validated_version, last_validated_image_version, "
+            "last_regressed_version, verdict_source FROM images"
+        ).fetchone()
+    assert row == (prior_state, "0.3.462", "9.5.20240101", "", record_result.INFRA_ERROR)
+
+
+def test_summary_preserves_escaped_diagnostics_and_counts_attempts(monkeypatch):
+    sent = []
+    monkeypatch.setattr(record_result, "_coverage_rows", lambda: [])
+    monkeypatch.setattr(
+        record_result, "_notify",
+        lambda subject, plain, html_body=None: sent.append((plain, html_body)),
+    )
+    reason = "[Environment preparation] failed\nstderr: <repository> & unavailable"
+    record_result._send_summary(
+        1, [], [], infra_errors=[{"label": "SLES 15", "reason": reason}],
+    )
+    plain, html = sent[0]
+    assert "attempted validation of 1" in plain
+    assert reason in plain
+    assert "attempted validation of <b>1</b>" in html
+    assert "white-space:pre-wrap" in html
+    assert "stderr: &lt;repository&gt; &amp; unavailable" in html
 
 
 # The exact string a real run wrote into the DB for Rocky 8 arm64: the VM never
