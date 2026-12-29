@@ -150,6 +150,9 @@ aznfs_version`). Add/rename fields here; Phase 3 (`run_phase3.py`) reads them.
 `.github/workflows/scan-marketplace.yml` -> `on.schedule.cron` (kept off the hour
 and off midnight on purpose - GitHub's scheduler is best-effort). Phase 2/3 chain
 off Phase 1 via `workflow_run`; each also has a manual `workflow_dispatch`.
+After changing any `cron` line, run **Schedule owner reset**
+(`schedule-owner.yml`) from the Actions tab. Otherwise the schedule runs as
+whoever made the change (README, *Who the schedules run as*).
 
 ### 10. Change e-mail recipients / content
 Recipients: the `NOTIFY_RECIPIENTS` repo variable (Phase 2/3); Phase 1 falls back
