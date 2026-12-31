@@ -45,6 +45,19 @@ Actions **concurrency group** (`marketplace-db`, `cancel-in-progress: false`) an
 never run at the same time — last-writer-wins on the cache would otherwise clobber
 verdicts.
 
+**Test runs never touch production data.** Only runs on `master` (scheduled,
+chained, or started by hand on `master`) are production. A run started by hand
+on any other branch (`gh workflow run <file> --ref <branch>`) is a test run:
+
+- it uses its own database, `~/aznfs-test-state/marketplace.db`, on the runner
+  it lands on, instead of `~/aznfs-state/marketplace.db`;
+- it never restores from or saves to the GitHub cache, so neither production's
+  data reaches it nor its data reaches GitHub;
+- a manual Phase 2/3 picks up the previous phase's output from its own branch
+  only, never production's (and production never picks up a test branch's);
+- it queues in its own concurrency group (`marketplace-db-test`), so it never
+  holds up a production run.
+
 ---
 
 ## The three workflows

@@ -15,10 +15,18 @@ permissions:
   actions: read
   contents: read
 
+# Production = master (scheduled runs always run on master). Any other branch
+# is a test run: it keeps its own database in ~/aznfs-test-state and never reads
+# the GitHub cache.
+env:
+  IS_PROD: ${{ github.ref_name == 'master' || github.event_name == 'schedule' || github.event_name == 'workflow_run' }}
+
 # Cache adoption can initialize the shared database, so queue behind any phase
 # that may be reading or writing the same file.
 concurrency:
-  group: marketplace-db
+  # Test runs (any branch but master) use their own database, so they queue
+  # separately and never hold up production.
+  group: ${{ (github.ref_name == 'master' || github.event_name == 'schedule' || github.event_name == 'workflow_run') && 'marketplace-db' || 'marketplace-db-test' }}
   cancel-in-progress: false
 
 jobs:
@@ -43,16 +51,21 @@ jobs:
       - name: Locate the shared database
         id: db
         run: |
-          mkdir -p "$HOME/aznfs-state"
-          echo "DB_PATH=$HOME/aznfs-state/marketplace.db" >> "$GITHUB_ENV"
-          if [ -s "$HOME/aznfs-state/marketplace.db" ]; then
+          STATE_DIR="$HOME/aznfs-state"
+          if [ "$IS_PROD" != "true" ]; then
+            STATE_DIR="$HOME/aznfs-test-state"
+            echo "Test run on '$GITHUB_REF_NAME': database $STATE_DIR, GitHub cache not used."
+          fi
+          mkdir -p "$STATE_DIR"
+          echo "DB_PATH=$STATE_DIR/marketplace.db" >> "$GITHUB_ENV"
+          if [ -s "$STATE_DIR/marketplace.db" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Restore database cache (only when the runner has no copy)
-        if: steps.db.outputs.present == 'false'
+        if: steps.db.outputs.present == 'false' && env.IS_PROD == 'true'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: marketplace.db
@@ -61,7 +74,7 @@ jobs:
             marketplace-db-v2-
 
       - name: Adopt a restored cache
-        if: steps.db.outputs.present == 'false'
+        if: steps.db.outputs.present == 'false' && env.IS_PROD == 'true'
         run: |
           if [ -s marketplace.db ]; then
             cp marketplace.db "$DB_PATH"
