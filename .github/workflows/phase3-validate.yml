@@ -48,6 +48,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Test runs (any branch but master) e-mail the person who started the run
+      # and the branch owner, or NOTIFY_RECIPIENTS_TEST when set.
+      - name: Pick who gets this test run's e-mail
+        id: who
+        if: env.IS_PROD != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+          NOTIFY_RECIPIENTS_TEST: ${{ vars.NOTIFY_RECIPIENTS_TEST }}
+        run: bash .github/scripts/test_recipients.sh >> "$GITHUB_OUTPUT"
+
       # ----------------------------------------------------------------
       # 2. The shared SQLite DB lives OUTSIDE the workspace. actions/checkout
       #    runs `git clean -ffdx`, which deletes any copy inside it, and the
@@ -234,9 +245,9 @@ jobs:
           # AZURE_CLIENT_ID (it ignores AZURE_MANAGED_IDENTITY_CLIENT_ID), so
           # export it here to pin both to the authorized user-assigned MI.
           AZURE_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
-          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || vars.NOTIFY_RECIPIENTS_TEST != '') && vars.ACS_ENDPOINT || '' }}
+          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || steps.who.outputs.to != '') && vars.ACS_ENDPOINT || '' }}
           ACS_SENDER: ${{ vars.ACS_SENDER }}
-          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && vars.NOTIFY_RECIPIENTS_TEST || vars.NOTIFY_RECIPIENTS }}
+          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && steps.who.outputs.to || vars.NOTIFY_RECIPIENTS }}
           # DB_PATH comes from the "Locate the shared database" step via
           # $GITHUB_ENV. Setting it here would override that and send writes
           # back into the workspace copy that checkout deletes.
@@ -301,9 +312,9 @@ jobs:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
           AZURE_MANAGED_IDENTITY_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
-          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || vars.NOTIFY_RECIPIENTS_TEST != '') && vars.ACS_ENDPOINT || '' }}
+          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || steps.who.outputs.to != '') && vars.ACS_ENDPOINT || '' }}
           ACS_SENDER: ${{ vars.ACS_SENDER }}
-          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && vars.NOTIFY_RECIPIENTS_TEST || vars.NOTIFY_RECIPIENTS }}
+          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && steps.who.outputs.to || vars.NOTIFY_RECIPIENTS }}
           PHASE3_RESOURCE_GROUP: ${{ env.IS_PROD != 'true' && vars.PHASE3_TEST_RESOURCE_GROUP || (env.IS_PROD == 'true' && vars.PHASE3_RESOURCE_GROUP || '') }}
           # Hours a tagged group may live before the janitor removes it. Default 0
           # (sweep on sight): a leaked group is one LISA failed to delete, so its

@@ -58,7 +58,7 @@ the workflows switch to test mode by themselves:
 | GitHub cache | restored (only if the runner has no file) and saved | the same; GitHub keeps each branch's copies to that branch, so a test run's database never reaches `master` |
 | Manual Phase 2/3 picks up the previous phase's output from | `master` | its own branch only |
 | Concurrency group | `marketplace-db` | `marketplace-db-test` |
-| E-mail | `NOTIFY_RECIPIENTS` | `NOTIFY_RECIPIENTS_TEST`; none if unset |
+| E-mail | `NOTIFY_RECIPIENTS` | the person who started the run and the branch owner (or `NOTIFY_RECIPIENTS_TEST` if set) |
 | Phase 3 VMs | `PHASE3_RESOURCE_GROUP` (or one group per environment) | `PHASE3_TEST_RESOURCE_GROUP`, required |
 
 To test a PR, push its branch to this repo (not a fork) and start the phases
@@ -71,8 +71,11 @@ gh workflow run phase3-validate.yml  --ref <branch>   # e.g. -f products=azfiles
 ```
 
 or use **Actions -> the workflow -> Run workflow -> "Use workflow from": your
-branch**. Results are in each run's log and summary, and in e-mail to
-`NOTIFY_RECIPIENTS_TEST` if set. Nothing needs undoing after the PR merges.
+branch**. Results are in each run's log and summary, and in e-mail to whoever
+started the run and the branch owner (the author of the branch's latest commit):
+each is the e-mail on their commits in this repo, kept only if it is an
+`@microsoft.com` address, so a private "noreply" address gets nothing. Nothing
+needs undoing after the PR merges.
 
 One-time setup for test runs:
 
@@ -83,7 +86,8 @@ One-time setup for test runs:
 - the repo variable `PHASE3_TEST_RESOURCE_GROUP`: a **dedicated, empty**
   resource group. The Phase 3 sweep deletes every VM in it, so never point it
   at a group holding anything else (such as the runner VMs);
-- optionally `NOTIFY_RECIPIENTS_TEST`: who gets e-mail from test runs.
+- optionally `NOTIFY_RECIPIENTS_TEST`: a fixed list that gets every test run's
+  e-mail instead of the person who started it and the branch owner.
 
 The test database persists on the test runner between tests; delete
 `~/aznfs-test-state/` there to start from empty.
@@ -458,7 +462,7 @@ Optional **repository variables**:
 | `PHASE3_MAX_PARALLEL_DISTROS` | Phase 3 | `1` (distros validated at once) |
 | `PHASE3_RESOURCE_GROUP` | Phase 3 | empty — LISA creates and deletes one RG per environment. Set it to pin all envs into one pre-created RG (see the RBAC note below) |
 | `PHASE3_IMAGE_REVALIDATE_DAYS` | Phase 2 | `15` (days before a changed marketplace image re-validates a supported distro; `0` disables) |
-| `NOTIFY_RECIPIENTS_TEST` | test runs | empty = test runs send no e-mail. Comma-separated list that gets e-mail from runs on branches other than `master` |
+| `NOTIFY_RECIPIENTS_TEST` | test runs | empty = each test run e-mails the person who started it and the branch owner (`@microsoft.com` only). Set a comma-separated list to send every test run's e-mail there instead |
 | `PHASE3_TEST_RESOURCE_GROUP` | test runs, Phase 3 | **required for Phase 3 test runs**: a dedicated, empty resource group for test VMs (swept after every test run) |
 
 Required RBAC on the Managed Identity:
