@@ -62,8 +62,11 @@ def _distro_plain(rollup: list[dict]) -> str:
 def send_phase1_summary(
     new_distros: list[dict],
     recipients: Iterable[str] | None = None,
+    package: str = "AzNFS",
 ) -> None:
-    """Phase 1 notification: NEW distro releases that need package validation.
+    """Phase 1 notification: NEW distro releases that need ``package`` validated.
+
+    Sent once per package, listing only the releases that package supports.
 
     Reports at the distro-release granularity only ΓÇö the cut-down list. The
     underlying SKU / version / region / architecture churn is deliberately not
@@ -80,10 +83,10 @@ def send_phase1_summary(
         return
 
     n = len(new_distros)
-    subject = f"[AzFilesAutoPackager] {n} new distro release(s) need validation"
+    subject = f"[AzFilesAutoPackager] {package}: {n} new distro release(s) need validation"
 
     plain = (
-        f"{n} new distro release(s) need validation by at least one package "
+        f"{n} new distro release(s) need {package} validation "
         f"(collapsed from marketplace SKUs; sku/version/region/architecture are "
         f"not part of a distro's identity):\n\n"
         f"{_distro_plain(new_distros)}"
@@ -93,7 +96,7 @@ def send_phase1_summary(
         f"<h3 style='font-family:Segoe UI,sans-serif'>Distro releases to validate "
         f"<span style='color:#888;font-weight:normal'>({n})</span></h3>"
         f"<p style='font-family:Segoe UI,sans-serif;color:#555'>"
-        f"New OS releases discovered on the marketplace ΓÇö the unit the pipeline validates. "
+        f"New OS releases discovered on the marketplace that {html.escape(package)} supports ΓÇö the unit the pipeline validates. "
         f"SKU / version / region / architecture are collapsed (shown as counts).</p>"
         f"{_distro_rows_html(new_distros)}"
     )
@@ -199,9 +202,8 @@ def send_monthly_reminder(
     # otherwise read as a permanent "0 awaiting publish" in every subject.
     pending = counts.get("pending_publish", 0)
     pending_subject = f", {pending} awaiting publish" if pending else ""
-    package_tag = "" if package == "AzNFS" else f" ({package})"
     subject = (
-        f"[AzFilesAutoPackager] Monthly reminder{package_tag}: "
+        f"[AzFilesAutoPackager] {package}: Monthly reminder: "
         f"{counts['known_supported']} supported, "
         f"{counts['known_unsupported']} unsupported"
         f"{pending_subject}, "
@@ -433,8 +435,12 @@ def send_phase2_summary(
     unsupported: list[dict] | None = None,
     errors: list[tuple[str, str]] | None = None,
     recipients: Iterable[str] | None = None,
+    package: str | None = None,
 ) -> None:
-    """The single end-of-run summary, rendered as four readable HTML tables.
+    """One package's end-of-run summary, rendered as four readable HTML tables.
+
+    ``package`` names the package in the subject; when omitted it is taken from
+    the rows (AzNFS if they name none).
 
     Each bucket is a list of small dicts (see ``orchestrator.NotifierLike``):
       * ``to_phase3``       -> {label, arch, url}
@@ -450,7 +456,7 @@ def send_phase2_summary(
     unsupported = unsupported or []
     errors = errors or []
 
-    tag = _packages_tag(to_phase3 + trusted + pending_publish + unsupported)
+    tag = package or _packages_tag(to_phase3 + trusted + pending_publish + unsupported)
     subject = (
         f"[{tag} Phase 2] run summary: {len(to_phase3)} to Phase 3, "
         f"{len(trusted)} trusted, {len(pending_publish)} pending publish, "

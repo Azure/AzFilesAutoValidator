@@ -711,3 +711,25 @@ def test_a_package_verdict_lands_in_its_own_table(tmp_path, monkeypatch):
         _afa_job(package_version="1.0-13", failure_reason="[Tier 4: mount] boom"))
     assert state == "regression" and reason.startswith(
         "package regression: Azure Files Authenticator 1.0-13")
+
+
+def test_each_package_gets_its_own_phase3_summary(tmp_path, monkeypatch):
+    db = str(tmp_path / "m.db")
+    db_manager.initialize(db, "db/schema.sql")
+    for sku, label in (("9-gen2", "RHEL 9"), ("96-gen2", "RHEL 9.6")):
+        db_manager.check_and_upsert(db, "RedHat", "RHEL", sku, "9.6.2026", "eastus",
+                                    "x86_64", "yum", label)
+    monkeypatch.setattr(record_result.config, "DB_PATH", db)
+    mails = []
+    monkeypatch.setattr(record_result, "_notify",
+                        lambda subject, plain, html_body=None: mails.append((subject, plain)))
+    aznfs = record_result.LisaJob(publisher="RedHat", image="RHEL", sku="9-gen2",
+                                  version="9.6.2026", region="eastus", distro_label="RHEL 9",
+                                  aznfs_version="0.3.458", lisa_passed=True)
+
+    record_result.run([aznfs, _afa_job(lisa_passed=True)])
+
+    assert [subject.split("]")[0] for subject, _ in mails] == [
+        "[AzNFS Phase 3", "[Azure Files Authenticator Phase 3"]
+    assert "RHEL 9.6" not in mails[0][1].split("e) Where")[0]
+    assert "label=RHEL 9.6" in mails[1][1]

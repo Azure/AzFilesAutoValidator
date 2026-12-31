@@ -58,14 +58,15 @@ def _identity(entry: dict) -> tuple[str, str, str, str, str]:
 class Phase1NotifierAdapter:
     """Adapt :class:`orchestrator.NotifierLike` onto Phase 1 ``scripts/notifier``.
 
-    Phase 2 sends exactly one e-mail per run -- the end-of-run summary listing
-    every distro and, for the failing ones, the reason. No per-distro mail.
+    Phase 2 sends one e-mail per package per run -- the end-of-run summary
+    listing every distro and, for the failing ones, the reason. No per-distro mail.
     """
 
     def __init__(self, notifier_mod: Any) -> None:
         self._n = notifier_mod
 
-    def notify_summary(self, processed, to_phase3, trusted, pending_publish, unsupported, errors) -> None:
+    def notify_summary(self, processed, to_phase3, trusted, pending_publish, unsupported, errors,
+                       package=None) -> None:
         self._n.send_phase2_summary(
             processed=processed,
             to_phase3=to_phase3,
@@ -73,6 +74,7 @@ class Phase1NotifierAdapter:
             pending_publish=pending_publish,
             unsupported=unsupported,
             errors=errors,
+            **({"package": package} if package else {}),
         )
 
 

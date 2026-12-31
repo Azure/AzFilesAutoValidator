@@ -281,6 +281,22 @@ def unvalidated_for_any(records_by_product: dict[str, list[dict]]) -> list[dict]
     return [r for r in first if r.get("id") in wanted]
 
 
+def new_releases_by_product(records_by_product: dict[str, list[dict]],
+                            known_labels: set[str]) -> dict[str, list[dict]]:
+    """Per package, the still-unknown releases it supports that were not tracked before.
+
+    Each package's new-release e-mail lists only these, so its owners are not
+    told about releases another package covers.
+    """
+    out: dict[str, list[dict]] = {}
+    for name, rows in records_by_product.items():
+        pending = [r for r in rows
+                   if r.get("validated") == "unknown" and aznfs_support.row_supported(r, name)]
+        out[name] = [d for d in rollup_by_distro(pending)
+                     if d["distro_label"] not in known_labels]
+    return out
+
+
 def best_images_for_changed(changed: list[dict], all_records: list[dict]) -> list[dict]:
     """Map changed SKUs to the SKU worth validating for each affected release.
 
@@ -675,7 +691,12 @@ def main() -> int:
             "(%d new + %d updated SKU row(s) underneath).",
             len(new_distros), len(new_images), len(updated_images),
         )
-        notifier.send_phase1_summary(new_distros)
+        # One new-release e-mail per package, listing only what it supports.
+        per_product = new_releases_by_product(records_by_product, known_distros_before)
+        for product in products.enabled():
+            releases = per_product.get(product.name, [])
+            if releases:
+                notifier.send_phase1_summary(releases, package=product.display_name)
         return 1
 
     logger.info(

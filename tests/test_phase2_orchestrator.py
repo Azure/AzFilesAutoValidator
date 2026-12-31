@@ -799,6 +799,14 @@ class PackageAwareDb(FakeDb):
         self.products.append(product)
 
 
+@dataclass
+class PackageAwareNotifier(FakeNotifier):
+    def notify_summary(self, processed, to_phase3, trusted, pending_publish, unsupported,
+                       errors, package="AzNFS"):
+        super().notify_summary(processed, to_phase3, trusted, pending_publish, unsupported, errors)
+        self.summaries[-1]["package"] = package
+
+
 def afa_entry(**kw):
     base = entry(publisher="RedHat", image="RHEL", sku="96-gen2", version="9.6.2026",
                  family="yum", distro_label="RHEL 9.6", _product="azfilesauth")
@@ -862,16 +870,25 @@ def test_azfilesauth_jobs_stay_one_per_rhel_minor():
     )
     entries = [afa_entry(), afa_entry(sku="97-gen2", distro_label="RHEL 9.7")]
 
-    jobs = run_phase2(entries, prod, PackageAwareDb(), FakeNotifier())
+    jobs = run_phase2(entries, prod, PackageAwareDb(), PackageAwareNotifier())
 
     assert sorted(j["distro_label"] for j in jobs) == ["RHEL 9.6", "RHEL 9.7"]
 
 
-def test_summary_rows_name_their_package():
+def test_each_package_gets_its_own_summary_e_mail():
     prod = PackageAwareProd(
-        repos={"rhel": {"9"}},
-        packages={("rhel", "9", "azfilesauth"): ["azfilesauth-1.0-12.el9.x86_64.rpm"]},
+        repos={"rhel": {"9", "9.0"}},
+        packages={("rhel", "9", "azfilesauth"): ["azfilesauth-1.0-12.el9.x86_64.rpm"],
+                  ("rhel", "9.0", "aznfs"): ["aznfs-0.3.458-1.x86_64.rpm"]},
     )
-    notifier = FakeNotifier()
-    run_phase2([afa_entry()], prod, PackageAwareDb(), notifier)
-    assert notifier.summaries[0]["to_phase3"][0]["product"] == "Azure Files Authenticator"
+    aznfs = entry(publisher="RedHat", image="RHEL", sku="9-gen2", version="9.6.2026",
+                  family="yum", distro_label="RHEL 9")
+    notifier = PackageAwareNotifier()
+
+    run_phase2([aznfs, afa_entry()], prod, PackageAwareDb(), notifier)
+
+    assert [(m["package"], m["processed"], [r["label"] for r in m["to_phase3"]])
+            for m in notifier.summaries] == [
+        ("AzNFS", 1, ["RHEL 9"]),
+        ("Azure Files Authenticator", 1, ["RHEL 9.6"]),
+    ]

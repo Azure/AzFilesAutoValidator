@@ -597,7 +597,7 @@ def process_job(job: LisaJob) -> Tuple[str, str]:
 
 
 def run(jobs: List[LisaJob]) -> Dict[str, int]:
-    """Record every job's verdict and send ONE summary e-mail. Returns counts."""
+    """Record every job's verdict and send one summary e-mail per package. Returns counts."""
     # Like Phase 1 (silent when no new distro is found), stay silent when there
     # is nothing to validate: no jobs means no verdicts, so skip the e-mail.
     if not jobs:
@@ -631,14 +631,20 @@ def run(jobs: List[LisaJob]) -> Dict[str, int]:
                 {**base, "urn": urn, "logs_url": logs_url,
                  "reason": reason or "validation failed"}
             )
-    packages = []
     for name in dict.fromkeys(j.product for j in jobs):
         try:
-            packages.append(products.get(name))
+            package = products.get(name)
         except KeyError:
-            logger.warning("unknown package %r in jobs; no coverage table for it", name)
-    _send_summary(len(jobs), supported, unsupported, regressions, infra_errors,
-                  packages=packages)
+            logger.warning("unknown package %r in jobs; no summary e-mail for it", name)
+            continue
+        shown = package.display_name
+
+        def mine(rows: List[Dict[str, str]]) -> List[Dict[str, str]]:
+            return [r for r in rows if r.get("product") == shown]
+
+        _send_summary(sum(1 for j in jobs if j.product == name), mine(supported),
+                      mine(unsupported), mine(regressions), mine(infra_errors),
+                      packages=[package])
     logger.info(
         "Phase 3: %d supported, %d unsupported, %d regressed, %d untestable (of %d)",
         len(supported), len(unsupported), len(regressions), len(infra_errors),

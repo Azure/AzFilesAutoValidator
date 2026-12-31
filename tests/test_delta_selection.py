@@ -78,3 +78,15 @@ def test_a_release_is_still_to_validate_while_any_package_has_not_validated_it()
 
     assert scan_marketplace.unvalidated_for_any({"aznfs": [done], "azfilesauth": [pending]}) == [done]
     assert scan_marketplace.unvalidated_for_any({"aznfs": [done], "azfilesauth": [done]}) == []
+
+
+def test_each_package_is_told_only_about_new_releases_it_supports():
+    rhel96 = {**_PLAIN, "id": 2, "publisher": "RedHat", "image": "RHEL", "sku": "96-gen2",
+              "distro_label": "RHEL 9.6", "architecture": "x86_64"}
+    ubuntu = {**_PLAIN, "id": 1}
+
+    out = scan_marketplace.new_releases_by_product(
+        {"aznfs": [ubuntu, rhel96], "azfilesauth": [ubuntu, rhel96]}, known_labels=set())
+
+    assert [d["distro_label"] for d in out["aznfs"]] == ["Ubuntu 22.04"]
+    assert [d["distro_label"] for d in out["azfilesauth"]] == ["RHEL 9.6", "Ubuntu 22.04"]

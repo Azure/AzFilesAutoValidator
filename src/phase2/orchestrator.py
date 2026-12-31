@@ -83,7 +83,8 @@ class NotifierLike(Protocol):
       * trusted         -> {"label", "arch"}
       * pending_publish -> {"label", "arch", "reason"}
       * unsupported     -> {"label", "arch", "reason"}
-    ``errors`` stays a list of ``(label, reason)`` tuples.
+    ``errors`` stays a list of ``(label, reason)`` tuples. One call per package;
+    a package other than AzNFS is named with an extra ``package=`` keyword.
     """
     def notify_summary(
         self,
@@ -637,8 +638,42 @@ def _dedup_label_arch(rows: list[dict]) -> list[dict]:
                                                 r.get("arch") or ""))
 
 
-def _error_label(label: str, product: "products.Product") -> str:
-    return label if product.is_legacy else f"{label} ({product.display_name})"
+def _send_summaries(notifier: NotifierLike, processed: dict[str, int],
+                    to_phase3: list[dict], trusted: list[dict],
+                    pending_publish: list[dict], unsupported: list[dict],
+                    errors: list[tuple[str, str, str]]) -> None:
+    """One summary e-mail per package, each with only that package's rows.
+
+    Like Phase 1 (which stays silent when no new distro is found), a package's
+    summary is only sent when it has something ACTIONABLE to report. The daily
+    known_supported re-check produces a big ``trusted`` bucket every run, so
+    trusted-only (nothing newer shipped) is NOT worth an e-mail -- it would be
+    daily noise. Mail only on to_phase3 / pending_publish / unsupported / errors.
+    """
+    legacy = products.get().display_name
+    names = list(dict.fromkeys(
+        [p.display_name for p in products.enabled()] + list(processed)))
+
+    def mine(rows: list[dict], name: str) -> list[dict]:
+        return [r for r in rows if (r.get("product") or legacy) == name]
+
+    for name in names:
+        bucket = {
+            "to_phase3": mine(to_phase3, name),
+            "trusted": mine(trusted, name),
+            "pending_publish": mine(pending_publish, name),
+            "unsupported": mine(unsupported, name),
+            "errors": [(label, reason) for pkg, label, reason in errors if pkg == name],
+        }
+        if not (bucket["to_phase3"] or bucket["pending_publish"]
+                or bucket["unsupported"] or bucket["errors"]):
+            if processed.get(name):
+                logger.info("Phase 2 (%s): nothing actionable (only trusted / nothing "
+                            "newer); skipping summary e-mail.", name)
+            continue
+        # AzNFS keeps the original call shape (see _list_packages).
+        extra = {} if name == legacy else {"package": name}
+        notifier.notify_summary(processed=processed.get(name, 0), **bucket, **extra)
 
 
 def run_phase2(
@@ -648,18 +683,22 @@ def run_phase2(
     notifier: NotifierLike,
     lisa_jobs_path: str | None = None,
 ) -> list[dict]:
-    """Process every image, write the Phase 3 hand-off, and send the single summary.
+    """Process every image, write the Phase 3 hand-off, and send the summaries.
 
     The DB side-effect runs once per input image (each SKU row gets its state),
     but the LISA hand-off and the summary tables are de-duplicated: the jobs to
     one entry per distinct prod package URL (latest image wins) and the report
     buckets to one row per (distro_label, architecture).
+
+    One summary e-mail per package, so each package's owners read only theirs.
     """
     raw_jobs: list[dict] = []
     unsupported: list[dict] = []
     pending_publish: list[dict] = []
     trusted: list[dict] = []
-    errors: list[tuple[str, str]] = []
+    # (package display name, label, reason)
+    errors: list[tuple[str, str, str]] = []
+    processed: dict[str, int] = {}
 
     for e in entries:
         label = e.get("distro_label", "?")
@@ -667,9 +706,11 @@ def run_phase2(
         try:
             product = _product_of(e)
         except KeyError as exc:
-            errors.append((label, f"unknown package {e.get('_product')!r}: {exc}"))
+            errors.append((products.get().display_name, label,
+                           f"unknown package {e.get('_product')!r}: {exc}"))
             continue
         shown = product.display_name
+        processed[shown] = processed.get(shown, 0) + 1
         try:
             result = process_entry(e, prod, db, product)
         except pmc_packages.ProbeError as exc:
@@ -683,13 +724,11 @@ def run_phase2(
                     db.mark_probe_failed(_identity(e), product=product.name)
             except Exception:  # pragma: no cover - marking is best-effort
                 logger.exception("Could not flag %s for retry", label)
-            errors.append((_error_label(label, product),
-                           f"PMC unreachable, verdict left unchanged: {exc}"))
+            errors.append((shown, label, f"PMC unreachable, verdict left unchanged: {exc}"))
             continue
         except Exception as exc:  # one image's failure never aborts the run
             logger.exception("Unexpected error processing %s for %s", label, shown)
-            errors.append((_error_label(label, product),
-                           f"orchestrator error (will retry next run): {exc}"))
+            errors.append((shown, label, f"orchestrator error (will retry next run): {exc}"))
             continue
 
         row = {"label": label, "arch": arch, "product": shown}
@@ -717,25 +756,8 @@ def run_phase2(
 
     if lisa_jobs_path:
         write_lisa_jobs(lisa_jobs, lisa_jobs_path)
-    # Like Phase 1 (which stays silent when no new distro is found), only send
-    # the summary e-mail when there is something ACTIONABLE to report. The daily
-    # known_supported re-check produces a big ``trusted`` bucket every run, so
-    # trusted-only (nothing newer shipped) is NOT worth an e-mail -- it would be
-    # daily noise. Mail only on to_phase3 / pending_publish / unsupported / errors.
-    if to_phase3 or pending_publish or unsupported or errors:
-        notifier.notify_summary(
-            processed=len(entries),
-            to_phase3=to_phase3,
-            trusted=trusted,
-            pending_publish=pending_publish,
-            unsupported=unsupported,
-            errors=errors,
-        )
-    else:
-        logger.info(
-            "Phase 2: nothing actionable (only trusted / nothing newer); "
-            "skipping summary e-mail."
-        )
+    _send_summaries(notifier, processed, to_phase3, trusted, pending_publish,
+                    unsupported, errors)
     logger.info(
         "Phase 2: %d processed | %d to-phase3 | %d trusted | %d pending-publish | %d known_unsupported | %d errors",
         len(entries), len(to_phase3), len(trusted), len(pending_publish), len(unsupported), len(errors),

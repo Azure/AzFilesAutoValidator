@@ -301,17 +301,21 @@ Sent via Azure Communication Services Email REST API using the VM's
 Managed Identity — no SMTP, no passwords. The same `notifier.py` is reused by
 all three phases.
 
+**Every e-mail is about one package.** Each phase sends a separate mail per
+package (AzNFS, Azure Files Authenticator, ...), named in the subject, with only
+that package's distros, so a package's owners can filter on their own mails.
+
 **Phase 1.** When a scan finds **new distro releases**, an email lists them (one
 row per OS release, with publishers / architectures / SKU counts collapsed):
 
-- `[AzFilesAutoPackager] 3 new distro release(s) need validation`
+- `[AzFilesAutoPackager] AzNFS: 3 new distro release(s) need validation`
 
 If no new distro releases are found, **no email is sent that day**. Separately,
 once per calendar month — on the first scan of the month — a digest lists every
-tracked distro release grouped into **three buckets by AzNFS validation state**
+tracked distro release grouped into **three buckets by that package's validation state**
 (`known_supported` / `known_unsupported` / `unknown`):
 
-- `[AzFilesAutoPackager] Monthly reminder: 8 supported, 3 unsupported, 1 unknown`
+- `[AzFilesAutoPackager] AzNFS: Monthly reminder: 8 supported, 3 unsupported, 1 unknown`
 
 The same buckets can be queried on demand, without waiting for the digest and
 without Azure credentials (it only reads the SQLite DB):
@@ -335,11 +339,13 @@ Phase 3 generates it (`--format markdown`) via `.github/scripts/report_status.sh
 at the end of every run — after the verdicts are written. Nothing is committed:
 the file is generated output and is gitignored.
 
-**Phase 2.** Exactly **one** summary e-mail per run, listing every image and —
+**Phase 2.** One summary e-mail per package per run (`[AzNFS Phase 2] run summary: ...`,
+`[Azure Files Authenticator Phase 2] ...`), sent only when that package has
+something actionable, listing every image and —
 for the actionable ones — the reason (to Phase 3, trusted, pending publish, or
 known-unsupported).
 
-**Phase 3.** Exactly **one** summary e-mail per run. Each distro gets a pass/fail
+**Phase 3.** One summary e-mail per package per run. Each distro gets a pass/fail
 line with the image URN, the run logs URL, and the DB state transition, e.g.:
 
 - pass: `validation done for distro RHEL 9.5` → `validation_state changed to known_supported in DB`
