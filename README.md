@@ -55,7 +55,7 @@ the workflows switch to test mode by themselves:
 |---|---|---|
 | Runner label | `azure-vm-marketplace` | `azure-vm-marketplace-test` |
 | Database | `~/aznfs-state/marketplace.db` | `~/aznfs-test-state/marketplace.db` |
-| GitHub cache | restored (only if the runner has no file) and saved | never read, never written |
+| GitHub cache | restored (only if the runner has no file) and saved | the same; GitHub keeps each branch's copies to that branch, so a test run's database never reaches `master` |
 | Manual Phase 2/3 picks up the previous phase's output from | `master` | its own branch only |
 | Concurrency group | `marketplace-db` | `marketplace-db-test` |
 | E-mail | `NOTIFY_RECIPIENTS` | `NOTIFY_RECIPIENTS_TEST`; none if unset |

@@ -16,8 +16,7 @@ permissions:
   contents: read
 
 # Production = master (scheduled runs always run on master). Any other branch
-# is a test run: it keeps its own database in ~/aznfs-test-state and never reads
-# the GitHub cache.
+# is a test run: it keeps its own database in ~/aznfs-test-state.
 env:
   IS_PROD: ${{ github.ref_name == 'master' || github.event_name == 'schedule' || github.event_name == 'workflow_run' }}
 
@@ -55,7 +54,7 @@ jobs:
           STATE_DIR="$HOME/aznfs-state"
           if [ "$IS_PROD" != "true" ]; then
             STATE_DIR="$HOME/aznfs-test-state"
-            echo "Test run on '$GITHUB_REF_NAME': database $STATE_DIR, GitHub cache not used."
+            echo "Test run on '$GITHUB_REF_NAME': database $STATE_DIR."
           fi
           mkdir -p "$STATE_DIR"
           echo "DB_PATH=$STATE_DIR/marketplace.db" >> "$GITHUB_ENV"
@@ -66,7 +65,7 @@ jobs:
           fi
 
       - name: Restore database cache (only when the runner has no copy)
-        if: steps.db.outputs.present == 'false' && env.IS_PROD == 'true'
+        if: steps.db.outputs.present == 'false'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: marketplace.db
@@ -75,7 +74,7 @@ jobs:
             marketplace-db-v2-
 
       - name: Adopt a restored cache
-        if: steps.db.outputs.present == 'false' && env.IS_PROD == 'true'
+        if: steps.db.outputs.present == 'false'
         run: |
           if [ -s marketplace.db ]; then
             cp marketplace.db "$DB_PATH"
