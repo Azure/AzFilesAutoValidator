@@ -35,7 +35,8 @@ jobs:
           github.event.workflow_run.conclusion == 'success' }}
     runs-on:
       - self-hosted
-      - azure-vm-marketplace
+      # master runs on the production runner; any other branch on the test runner.
+      - ${{ (github.ref_name == 'master' || github.event_name == 'schedule' || github.event_name == 'workflow_run') && 'azure-vm-marketplace' || 'azure-vm-marketplace-test' }}
 
     # No `permissions:` block: nothing in this job pushes any more, so the
     # defaults are enough.
@@ -233,9 +234,9 @@ jobs:
           # AZURE_CLIENT_ID (it ignores AZURE_MANAGED_IDENTITY_CLIENT_ID), so
           # export it here to pin both to the authorized user-assigned MI.
           AZURE_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
-          ACS_ENDPOINT: ${{ vars.ACS_ENDPOINT }}
+          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || vars.NOTIFY_RECIPIENTS_TEST != '') && vars.ACS_ENDPOINT || '' }}
           ACS_SENDER: ${{ vars.ACS_SENDER }}
-          NOTIFY_RECIPIENTS: ${{ vars.NOTIFY_RECIPIENTS }}
+          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && vars.NOTIFY_RECIPIENTS_TEST || vars.NOTIFY_RECIPIENTS }}
           # DB_PATH comes from the "Locate the shared database" step via
           # $GITHUB_ENV. Setting it here would override that and send writes
           # back into the workspace copy that checkout deletes.
@@ -247,7 +248,7 @@ jobs:
           # Network/Storage Account/Virtual Machine Contributor on THAT RG
           # (no subscription-scope resourcegroups/write). Driver forces
           # concurrency=1 when set. Empty => per-env RGs (needs sub-scope).
-          PHASE3_RESOURCE_GROUP: ${{ vars.PHASE3_RESOURCE_GROUP }}
+          PHASE3_RESOURCE_GROUP: ${{ env.IS_PROD != 'true' && vars.PHASE3_TEST_RESOURCE_GROUP || (env.IS_PROD == 'true' && vars.PHASE3_RESOURCE_GROUP || '') }}
           # Region for the pinned RG (must match the runbook's `location`).
           PHASE3_LOCATION: ${{ vars.PHASE3_LOCATION }}
         run: |
@@ -256,6 +257,13 @@ jobs:
           if [ ! -s output/lisa_jobs.json ]; then
             echo "No output/lisa_jobs.json from Phase 2; nothing to validate."
             exit 0
+          fi
+          # A test run can overlap a production run, and both sweep up after
+          # themselves; only a dedicated pinned group keeps each sweep away
+          # from the other's live VMs.
+          if [ "$IS_PROD" != "true" ] && [ -z "${PHASE3_RESOURCE_GROUP:-}" ]; then
+            echo "::error::Test runs need the PHASE3_TEST_RESOURCE_GROUP repo variable: a dedicated, empty resource group for test VMs."
+            exit 1
           fi
           # Activate the LISA engine venv (path overridable via LISA_VENV).
           source "${LISA_VENV:-$HOME/lisa-venv}/bin/activate"
@@ -293,10 +301,10 @@ jobs:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
           AZURE_MANAGED_IDENTITY_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
-          ACS_ENDPOINT: ${{ vars.ACS_ENDPOINT }}
+          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || vars.NOTIFY_RECIPIENTS_TEST != '') && vars.ACS_ENDPOINT || '' }}
           ACS_SENDER: ${{ vars.ACS_SENDER }}
-          NOTIFY_RECIPIENTS: ${{ vars.NOTIFY_RECIPIENTS }}
-          PHASE3_RESOURCE_GROUP: ${{ vars.PHASE3_RESOURCE_GROUP }}
+          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && vars.NOTIFY_RECIPIENTS_TEST || vars.NOTIFY_RECIPIENTS }}
+          PHASE3_RESOURCE_GROUP: ${{ env.IS_PROD != 'true' && vars.PHASE3_TEST_RESOURCE_GROUP || (env.IS_PROD == 'true' && vars.PHASE3_RESOURCE_GROUP || '') }}
           # Hours a tagged group may live before the janitor removes it. Default 0
           # (sweep on sight): a leaked group is one LISA failed to delete, so its
           # VMs are minutes old and any grace period would hide exactly the leak
@@ -313,6 +321,12 @@ jobs:
           # VM here and everything from this run is finished with. With no RG
           # pinned the janitor sweeps the tagged groups LISA failed to delete.
           # Built as an array so the RG name is unambiguously one argument.
+          # A test run without its own group created no VMs (the validation step
+          # refuses), and sweeping the tagged groups could hit production's.
+          if [ "$IS_PROD" != "true" ] && [ -z "${PHASE3_RESOURCE_GROUP:-}" ]; then
+            echo "Test run without PHASE3_TEST_RESOURCE_GROUP: nothing to sweep."
+            exit 0
+          fi
           ARGS=(--older-than-hours "${PHASE3_SWEEP_GRACE_HOURS:-0}" --alert)
           if [ -n "${PHASE3_RESOURCE_GROUP:-}" ]; then
             ARGS=(--resource-group "$PHASE3_RESOURCE_GROUP" "${ARGS[@]}")

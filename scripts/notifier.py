@@ -266,6 +266,11 @@ def send_monthly_reminder(
 
 
 def _send(subject: str, plain: str, html_body: str, recipients: list[str]) -> None:
+    # No endpoint/sender means e-mail is switched off (local runs, and test runs
+    # with no NOTIFY_RECIPIENTS_TEST): skip quietly instead of failing to send.
+    if not config.ACS_ENDPOINT or not config.ACS_SENDER:
+        logger.info("E-mail not configured (ACS_ENDPOINT/ACS_SENDER); not sending: %s", subject)
+        return
     message = {
         "senderAddress": config.ACS_SENDER,
         "recipients": {"to": [{"address": addr.strip()} for addr in recipients if addr.strip()]},

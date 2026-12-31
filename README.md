@@ -45,18 +45,48 @@ Actions **concurrency group** (`marketplace-db`, `cancel-in-progress: false`) an
 never run at the same time — last-writer-wins on the cache would otherwise clobber
 verdicts.
 
-**Test runs never touch production data.** Only runs on `master` (scheduled,
-chained, or started by hand on `master`) are production. A run started by hand
-on any other branch (`gh workflow run <file> --ref <branch>`) is a test run:
+### Testing a PR before it is merged
 
-- it uses its own database, `~/aznfs-test-state/marketplace.db`, on the runner
-  it lands on, instead of `~/aznfs-state/marketplace.db`;
-- it never restores from or saves to the GitHub cache, so neither production's
-  data reaches it nor its data reaches GitHub;
-- a manual Phase 2/3 picks up the previous phase's output from its own branch
-  only, never production's (and production never picks up a test branch's);
-- it queues in its own concurrency group (`marketplace-db-test`), so it never
-  holds up a production run.
+Only runs on `master` (scheduled, chained, or started by hand on `master`) are
+production. A run started by hand on any other branch is a **test run**, and
+the workflows switch to test mode by themselves:
+
+| | Production (`master`) | Test run (any other branch) |
+|---|---|---|
+| Runner label | `azure-vm-marketplace` | `azure-vm-marketplace-test` |
+| Database | `~/aznfs-state/marketplace.db` | `~/aznfs-test-state/marketplace.db` |
+| GitHub cache | restored (only if the runner has no file) and saved | never read, never written |
+| Manual Phase 2/3 picks up the previous phase's output from | `master` | its own branch only |
+| Concurrency group | `marketplace-db` | `marketplace-db-test` |
+| E-mail | `NOTIFY_RECIPIENTS` | `NOTIFY_RECIPIENTS_TEST`; none if unset |
+| Phase 3 VMs | `PHASE3_RESOURCE_GROUP` (or one group per environment) | `PHASE3_TEST_RESOURCE_GROUP`, required |
+
+To test a PR, push its branch to this repo (not a fork) and start the phases
+on it, one after another (branches do not chain automatically):
+
+```bash
+gh workflow run scan-marketplace.yml --ref <branch>   # fills the test database
+gh workflow run phase2-publish.yml   --ref <branch>   # e.g. -f products=azfilesauth
+gh workflow run phase3-validate.yml  --ref <branch>   # e.g. -f products=azfilesauth
+```
+
+or use **Actions -> the workflow -> Run workflow -> "Use workflow from": your
+branch**. Results are in each run's log and summary, and in e-mail to
+`NOTIFY_RECIPIENTS_TEST` if set. Nothing needs undoing after the PR merges.
+
+One-time setup for test runs:
+
+- a second self-hosted runner registered with the labels `self-hosted` and
+  `azure-vm-marketplace-test` (with the same managed identity and LISA setup as
+  the production runner). Until it exists, test runs wait in the queue; they
+  never fall back to the production runner;
+- the repo variable `PHASE3_TEST_RESOURCE_GROUP`: a **dedicated, empty**
+  resource group. The Phase 3 sweep deletes every VM in it, so never point it
+  at a group holding anything else (such as the runner VMs);
+- optionally `NOTIFY_RECIPIENTS_TEST`: who gets e-mail from test runs.
+
+The test database persists on the test runner between tests; delete
+`~/aznfs-test-state/` there to start from empty.
 
 ---
 
@@ -428,6 +458,8 @@ Optional **repository variables**:
 | `PHASE3_MAX_PARALLEL_DISTROS` | Phase 3 | `1` (distros validated at once) |
 | `PHASE3_RESOURCE_GROUP` | Phase 3 | empty — LISA creates and deletes one RG per environment. Set it to pin all envs into one pre-created RG (see the RBAC note below) |
 | `PHASE3_IMAGE_REVALIDATE_DAYS` | Phase 2 | `15` (days before a changed marketplace image re-validates a supported distro; `0` disables) |
+| `NOTIFY_RECIPIENTS_TEST` | test runs | empty = test runs send no e-mail. Comma-separated list that gets e-mail from runs on branches other than `master` |
+| `PHASE3_TEST_RESOURCE_GROUP` | test runs, Phase 3 | **required for Phase 3 test runs**: a dedicated, empty resource group for test VMs (swept after every test run) |
 
 Required RBAC on the Managed Identity:
 

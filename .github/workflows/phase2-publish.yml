@@ -42,7 +42,8 @@ jobs:
           github.event.workflow_run.conclusion == 'success' }}
     runs-on:
       - self-hosted
-      - azure-vm-marketplace
+      # master runs on the production runner; any other branch on the test runner.
+      - ${{ (github.ref_name == 'master' || github.event_name == 'schedule' || github.event_name == 'workflow_run') && 'azure-vm-marketplace' || 'azure-vm-marketplace-test' }}
 
     steps:
       # ----------------------------------------------------------------
@@ -161,9 +162,9 @@ jobs:
           # --- Azure creds for the in-process ACS e-mail notifier (shared with Phase 1) ---
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_MANAGED_IDENTITY_CLIENT_ID: ${{ vars.AZURE_MANAGED_IDENTITY_CLIENT_ID }}
-          ACS_ENDPOINT: ${{ vars.ACS_ENDPOINT }}
+          ACS_ENDPOINT: ${{ (env.IS_PROD == 'true' || vars.NOTIFY_RECIPIENTS_TEST != '') && vars.ACS_ENDPOINT || '' }}
           ACS_SENDER: ${{ vars.ACS_SENDER }}
-          NOTIFY_RECIPIENTS: ${{ vars.NOTIFY_RECIPIENTS }}
+          NOTIFY_RECIPIENTS: ${{ env.IS_PROD != 'true' && vars.NOTIFY_RECIPIENTS_TEST || vars.NOTIFY_RECIPIENTS }}
           # --- PMC prod content server (public, anonymous). Override only for testing. ---
           PROD_REPO_BASE: ${{ vars.PROD_REPO_BASE }}
           HTTP_TIMEOUT: ${{ vars.HTTP_TIMEOUT }}

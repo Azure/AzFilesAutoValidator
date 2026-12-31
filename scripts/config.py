@@ -115,8 +115,10 @@ _DEFAULT_RECIPIENTS = (
     "vaibsharma@microsoft.com,"
     "t-arohi@microsoft.com"
 )
+# ``or``, not a get-default: an unset GitHub Actions variable arrives as an
+# empty string, which must still mean "use the default list".
 NOTIFY_RECIPIENTS: list[str] = [
     addr.strip()
-    for addr in os.environ.get("NOTIFY_RECIPIENTS", _DEFAULT_RECIPIENTS).split(",")
+    for addr in (os.environ.get("NOTIFY_RECIPIENTS") or _DEFAULT_RECIPIENTS).split(",")
     if addr.strip()
 ]

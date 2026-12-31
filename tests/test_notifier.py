@@ -183,3 +183,24 @@ def test_monthly_subject_stays_quiet_when_nothing_is_pending(notifier):
 
     subject = instance.begin_send.call_args[0][0]["content"]["subject"]
     assert "awaiting publish" not in subject
+
+
+def test_nothing_is_sent_when_email_is_not_configured(notifier, monkeypatch):
+    # Test runs without NOTIFY_RECIPIENTS_TEST get an empty ACS_ENDPOINT.
+    mod, client_cls = notifier
+    monkeypatch.setattr(mod.config, "ACS_ENDPOINT", "")
+
+    mod.notify("subject", "body")
+
+    client_cls.assert_not_called()
+
+
+def test_empty_recipient_variable_means_the_default_list(monkeypatch):
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "00000000-0000-0000-0000-000000000000")
+    monkeypatch.setenv("NOTIFY_RECIPIENTS", "")
+    monkeypatch.syspath_prepend(str(SCRIPTS_DIR))
+    sys.modules.pop("config", None)
+    config = importlib.import_module("config")
+    sys.modules.pop("config", None)
+
+    assert config.NOTIFY_RECIPIENTS == [a.strip() for a in config._DEFAULT_RECIPIENTS.split(",")]
