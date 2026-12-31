@@ -1,0 +1,140 @@
+# Phase 3 - azfilesauth (Azure Files Authenticator) package validation runbook.
+#
+# Runs the AzFilesAuthValidation suite (install lifecycle, SMB mount
+# authenticated with the VM's managed identity + simple I/O, and the
+# azfilesrefresh daemon) against a single marketplace image.
+#
+# The SMB cases give the VM a system-assigned identity and create a storage
+# account + role assignment with the `az` CLI, so the runner must be logged in
+# (`az login`) with rights to do that in the VM's resource group.
+#
+# Example:
+#   lisa -r runbooks/azfilesauth_validation.yml \
+#     -v subscription_id:<sub> \
+#     -v marketplace_image:"RedHat:RHEL:9_6:latest" \
+#     -v package_url:"https://packages.microsoft.com/rhel/9/prod/Packages/a/azfilesauth-1.0-12.el9.x86_64.rpm" \
+#     -v expected_version:"1.0-12"
+name: "AzFilesAuth-Phase3-Validation"
+# How many environments (VMs) run at once. Each case uses its own fresh VM, so
+# this many cases/distros validate in parallel - wall-clock collapses to ~the
+# slowest single case instead of the sum.
+#
+# PARALLELISM REQUIRES AN UN-PINNED RESOURCE GROUP. LISA uses a single fixed ARM
+# deployment name and one SSH key file *per resource group*, so two environments
+# sharing one pinned RG collide (DeploymentActive / SSH-key race). With
+# resource_group_name left empty (the default below), LISA creates one RG per
+# environment - each with its own VNet, deployment and key - so they run
+# independently. Keep concurrency at 1 only if you pin resource_group_name.
+concurrency: $(concurrency)
+# Discover the test suite from THIS repo (path is relative to this runbook):
+# phase3/runbooks/azfilesauth_validation.yml -> ../testsuites = phase3/testsuites.
+# LISA itself is installed in the venv; only the test code is loaded from here.
+extension:
+  - "../testsuites"
+variable:
+  # --- Azure / platform ---
+  - name: subscription_id
+    value: ""
+  - name: location
+    value: "centralindia"
+  # EMPTY by default: LISA creates a fresh RG per environment and DELETES it at
+  # the end. Deleting the group is its only cleanup -- pin an RG here and it
+  # skips deletion entirely (it must not destroy a group it did not create) and
+  # every VM it provisions survives the run. Pin one only if the runner identity
+  # cannot be given subscription-scope rights, and expect concurrency=1.
+  - name: resource_group_name
+    value: ""
+  - name: marketplace_image
+    value: "RedHat:RHEL:9_6:latest"
+  - name: vm_size
+    value: ""
+  - name: auth_type
+    value: "default"
+  - name: admin_private_key_file
+    value: ""
+    is_secret: true
+  - name: azure_arm_access_token
+    value: ""
+    is_secret: true
+  # true: VM gets a public IP so a dev box / WSL runner can SSH in (local runs).
+  # Set to false for automation on a runner that shares the VM's VNet.
+  - name: use_public_ips
+    value: true
+  # The NSG SSH (port 22) allow-rule is locked to this source IP. LISA auto-
+  # detects the runner's public IP if left empty, but the NSG persists across
+  # runs in the pinned resource group, so a stale rule can block you when your
+  # IP changes. Pass your CURRENT public IP here, e.g.
+  #   -v source_address_prefix:$(curl -s https://api.ipify.org)
+  - name: source_address_prefix
+    value: ""
+  - name: keep_environment
+    value: "no"
+  # Environments to run at once. Works with the default empty resource_group_name
+  # (one RG per env). Bounded by your subscription's vCPU quota in the region
+  # (each VM here is 2 vCPUs). Set to 1 if you pin resource_group_name.
+  - name: concurrency
+    value: 3
+  # Select which case(s) to run. The `name` criteria is a regex fullmatch, so
+  # the default runs all three; pass a full case name to run just one,
+  # e.g. -v case_name:verify_azfilesauth_install_lifecycle
+  - name: case_name
+    value: "verify_azfilesauth.*"
+
+  # --- azfilesauth package validation inputs (read by the test suite) ---
+  # The PMC prod download URL of the exact package Phase 2 published.
+  - name: package_url
+    value: ""
+    is_case_visible: true
+  # Expected VERSION-RELEASE, e.g. "1.0-12" (matches rpm "1.0-12.el9" but not
+  # "1.0-120"). Empty skips the version assertions.
+  - name: expected_version
+    value: ""
+    is_case_visible: true
+  # How long to retry `azfilesauthmanager set --system` while the new role
+  # assignment propagates before reporting an infra error.
+  - name: azfilesauth_role_wait_seconds
+    value: 600
+    is_case_visible: true
+  # Region for the test storage account. Empty = the VM's location.
+  - name: azfilesauth_location_override
+    value: ""
+    is_case_visible: true
+
+notifier:
+  - type: console
+  - type: html
+  # Machine-readable results for automation: the driver parses this XML to map
+  # each case (and, with the batch combinator, each distro) to PASSED/FAILED.
+  # append_message_id keeps per-combinator-item case names distinct.
+  - type: junit
+    path: lisa.junit.xml
+
+platform:
+  - type: azure
+    admin_private_key_file: $(admin_private_key_file)
+    keep_environment: $(keep_environment)
+    azure:
+      use_public_address: $(use_public_ips)
+      source_address_prefixes: $(source_address_prefix)
+      credential:
+        type: $(auth_type)
+        token: $(azure_arm_access_token)
+      resource_group_name: $(resource_group_name)
+      # Marks the groups LISA creates as ours, so scripts/vm_janitor.py can find
+      # an orphan left by a crash without guessing from its name.
+      resource_group_tags:
+        created_by: azfilesauth-phase3
+      subscription_id: $(subscription_id)
+    requirement:
+      core_count: 2
+      azure:
+        marketplace: $(marketplace_image)
+        location: $(location)
+        vm_size: $(vm_size)
+        osdisk_size_in_gb: 64
+
+testcase:
+  - criteria:
+      # Name match is a regex/substring: the default "verify_azfilesauth.*"
+      # matches all three cases; pass a full case name to run just one.
+      name: $(case_name)
