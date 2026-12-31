@@ -15,6 +15,24 @@ It is a run report rather than a committed file. `master` is protected, so a pus
 from CI is rejected, and the separate `status-page` branch it used to be pushed
 to went stale whenever a run failed before reaching that step.
 
+## Packages validated
+
+The pipeline was built for AzNFS and validates other Azure Files Linux client
+packages the same way. Each package is one entry in
+[`scripts/products.yaml`](scripts/products.yaml): its PMC name, version series,
+supported distros, and Phase 3 suite. Verdicts are kept per package, so a distro
+can be supported for one and not yet for another, and every report has one
+section per package.
+
+| Package | PMC name | Tracked builds | Phase 2 | Phase 3 |
+|---|---|---|---|---|
+| AzNFS | `aznfs` | `0.3.x` | yes | yes |
+| Azure Files Authenticator | `azfilesauth` | `1.0-N` | yes | suite written, off until brought up on VMs ([plan](docs/AZFILESAUTH-ONBOARDING-PLAN.md)) |
+
+Most of this README describes AzNFS; the same flow applies to every package.
+To add one, see [`docs/MODIFYING-THE-CODE.md`](docs/MODIFYING-THE-CODE.md) ->
+"How to add a package".
+
 ## Pipeline overview
 
 | Phase | Workflow (`name`) | What it does | Output |
@@ -187,16 +205,19 @@ scripts/                   Phase 1 + shared helpers
   db_manager.py            SQLite ops, dedup/classification, meta table
   notifier.py              ACS Email via Managed Identity (used by all phases)
   scan_marketplace.py      Phase 1 entry point
+  products.yaml            The packages validated (name, series, support, suite)
+  products.py              Loads products.yaml
+  aznfs_support.py         Evaluates each package's support rules
 src/phase2/                Phase 2 (PMC prod validation)
-  orchestrator.py          The 3 gates + AzNFS support policy
+  orchestrator.py          The 3 gates + support policy, per package
   pmc_packages.py          Read-only packages.microsoft.com client
   distro_map.yaml          distro_label/publisher -> PMC <distro> segment
   run.py                   Phase 2 entry point + Phase 1 adapters
 phase3/                    Phase 3 (LISA validation)
   run_phase3.py            Driver: per-distro LISA run -> verdict
   setup_lisa.sh            Idempotent LISA-engine bootstrap
-  testsuites/              The LISA 5-tier AzNFS suite
-  runbooks/                LISA runbooks
+  testsuites/              The LISA suites (AzNFS, Azure Files Authenticator)
+  runbooks/                LISA runbooks, one per package
   orchestrator/
     record_result.py       DB verdict + single summary e-mail
 docs/PHASE3.md             Phase 3 design + bring-up notes
@@ -222,6 +243,10 @@ highlights:
 | `last_validated`, `last_validated_version`, `last_validated_image_version`, `last_regressed_version` | Stamped by Phase 2/3 when a verdict is recorded: the timestamp, the validated AzNFS version + marketplace image (Gate 3's re-validation baselines), and the AzNFS version that regressed on an already-supported distro (if any). |
 | `verdict_source` | Which phase decided: `gate` (Phase 2 repo/package lookup) or `lisa` (Phase 3 ran the suite on a VM). Phase 2 re-checks its own `gate` verdicts every run, so a `known_unsupported` that was stale heals itself; `lisa` verdicts are left alone so a failing distro is not re-provisioned daily. Also holds `probe_error`, which is **not** a verdict: it means the last check could not reach PMC, so `validated` was left untouched and the row is retried on the next run. Any real verdict clears it. |
 | `date_added`, `last_modified`, `last_checked` | All reset to "now" on a version bump. |
+
+The verdict columns above (`validated` through `verdict_source`) are **AzNFS's**.
+Every other package keeps the same columns in an `image_validation` row per
+(image, package); no row means `unknown`. See [`docs/SCHEMA.md`](docs/SCHEMA.md).
 
 A small `meta` key/value table (same DB) holds cross-run state such as the
 monthly-digest marker and the `EMIT_BACKLOG` one-shot token.
@@ -360,6 +385,14 @@ released back to `unknown` on the next run.
 The **AzNFS-supported distros** are: Ubuntu 18.04 / 20.04 / 22.04 / 24.04 / 26.04;
 RHEL 7 / 8 / 9 / 10; Rocky 8 / 9; SLES 15 / 16; Debian 13; Azure Linux 3 / 4.
 
+**Azure Files Authenticator** runs the same gates with its own rules: Ubuntu
+22.04 / 24.04, RHEL 9.6+ and 10.1+ (installed from the major's pocket, `rhel/9`
+and `rhel/10`, so every minor is a separate job), SLES 15 SP6+ (the service pack
+is read from the offer), and Azure Linux 3 (`ms-oss` sub-repo). It has no
+`packages.csv`: a supported distro with no build is reported as *publish
+needed*, and a build that exists for one architecture but not the other is
+reported the same way.
+
 ## Phase 3 — LISA validation
 
 Each emitted job provisions a fresh VM and runs the AzNFS 5-tier suite
@@ -415,6 +448,8 @@ Optional **repository variables**:
 | `PHASE3_MAX_PARALLEL_DISTROS` | Phase 3 | `1` (distros validated at once) |
 | `PHASE3_RESOURCE_GROUP` | Phase 3 | empty — LISA creates and deletes one RG per environment. Set it to pin all envs into one pre-created RG (see the RBAC note below) |
 | `PHASE3_IMAGE_REVALIDATE_DAYS` | Phase 2 | `15` (days before a changed marketplace image re-validates a supported distro; `0` disables) |
+| `PHASE2_PRODUCTS` | Phase 2 | empty = every enabled package in `scripts/products.yaml`; e.g. `aznfs` to check one (the `products` dispatch input wins) |
+| `PHASE3_PRODUCTS` | Phase 3 | empty = packages with `phase3_enabled: true`; e.g. `aznfs,azfilesauth` to also run a package that is still off (the `products` dispatch input wins) |
 
 Required RBAC on the Managed Identity:
 
@@ -431,6 +466,14 @@ Required RBAC on the Managed Identity:
 Scoping the last three to a single pre-created RG (and setting
 `PHASE3_RESOURCE_GROUP`) avoids `resourcegroups/write`, but LISA will then never
 delete anything — see `scripts/vm_janitor.py`.
+
+For the **Azure Files Authenticator** suite (only when it runs in Phase 3), the
+suite also gives each test VM a system-assigned identity and grants it
+*Storage File Data SMB MI Admin* on a storage account it creates, so the runner
+identity additionally needs:
+  - **Role Based Access Control Administrator**, constrained to assigning only
+    *Storage File Data SMB MI Admin* (or User Access Administrator) — at the
+    pinned RG when `PHASE3_RESOURCE_GROUP` is set, otherwise the subscription.
 
 Required runner: a self-hosted runner registered to the repo with labels
 `self-hosted` and `azure-vm-marketplace` (every workflow targets that exact

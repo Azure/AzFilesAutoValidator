@@ -348,6 +348,41 @@ blocking. The `rhui-azure-*` client was already current there and on the LISA VM
 so RHUI was never the cause; the `handle_rhui_issue()` + `yum clean all` step is
 kept only as cheap defence for images that do ship a stale client.
 
+## Other packages: Azure Files Authenticator
+
+Phase 3 runs one suite per package. Each job carries `product`; the driver
+(`run_phase3.runbook_for()`) runs that package's `runbook` from
+`scripts/products.yaml` and passes its `runbook_vars` names for the package URL
+and expected version. A package with `phase3_enabled: false` is skipped and
+logged unless the run names it in `PHASE3_PRODUCTS` (the Phase 3 `products`
+dispatch input). Verdicts go to that package's own row (`image_validation`), so
+an AzNFS verdict is never affected.
+
+**azfilesauth** (`phase3/testsuites/azfilesauth_validation.py`,
+`phase3/runbooks/azfilesauth_validation.yml`) gets Kerberos tickets for Azure
+Files SMB with a managed identity. It is **written but not yet run on a VM**;
+`phase3_enabled` stays `false` until it has been brought up per distro.
+
+| Case | Tiers | Checks |
+|---|---|---|
+| `verify_azfilesauth_install_lifecycle` | 1-3 | package file signature + name/version; install with the Microsoft repo registered, reinstall, uninstall; version, `azfilesauthmanager --version`, `azfilesrefresh`, `libazfilesauth`, `/etc/azfilesauth/config.yaml` (0600), `azfilesrefresh.service`, Python deps |
+| `verify_azfilesauth_smb_mi_mount` | 4 | `azfilesauthmanager set <endpoint> --system`; a `cifs/<account>...` credential is listed; `mount -t cifs -o sec=krb5,cruid=...`; write/read/delete |
+| `verify_azfilesauth_refresh` | 5 | `azfilesrefresh` active under systemd, survives a restart, mount and credential still work |
+
+LISA can neither give its VMs a managed identity nor create an SMB share with
+OAuth, so cases 2-3 do that setup on the runner with the `az` CLI: enable a
+system-assigned identity on the VM, create a storage account (`--enable-smb-oauth
+true`, tagged `created_by=azfilesauth-phase3`) and an SMB share, assign
+*Storage File Data SMB MI Admin*, and retry `set` until the role takes effect
+(`azfilesauth_role_wait_seconds`, default 600). Any of that failing raises
+`[Setup: infra] ...`, which the driver treats as "could not test" and retries.
+Teardown deletes the role assignment and storage account; a failure there is
+only logged and `scripts/vm_janitor.py` sweeps tagged storage accounts.
+
+Bring-up: the runner identity needs the role-assignment right (README ->
+permissions), then run Phase 3 manually per distro with `products=azfilesauth`
+and `PHASE3_DISTRO_FILTER`.
+
 ## Open follow-ups
 
 - Confirm exact names/paths: package (`aznfs`), service (`aznfswatchdog`),
@@ -355,3 +390,5 @@ kept only as cheap defence for images that do ship a stale client.
 - Confirm exact AzNFS mount syntax and the EIT mount option.
 - Decide install order: prod URL first vs PMC repo first.
 - Later tiers: upgrade/auto-update, port-kill + multi-account resilience.
+- azfilesauth: bring the suite up on each supported distro/arch, then set
+  `phase3_enabled: true` (see docs/AZFILESAUTH-ONBOARDING-PLAN.md).

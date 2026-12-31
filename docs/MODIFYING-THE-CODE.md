@@ -11,11 +11,12 @@ codebase. Paths are relative to the repo root.
 | Add / remove a marketplace publisher | `scripts/config.py` (+ `src/phase2/distro_map.yaml`) | `PUBLISHERS` |
 | Change the regions scanned | `scripts/config.py` | `REGIONS` |
 | Change the prod content server (base URL) | repo variable `PROD_REPO_BASE` (or `pmc_packages.py`) | `PROD_BASE` |
-| Change the package directory / query URL on prod | `src/phase2/pmc_packages.py` | `aznfs_dir_url()` |
-| Change the version format / "latest" lineage | `src/phase2/pmc_packages.py` | `AZNFS_SERIES`, `in_series()` |
-| Change the supported-distro allow-list | `src/phase2/orchestrator.py` | `_SUPPORTED_*`, `_is_aznfs_supported_distro()` |
-| Change the support-matrix (packages.csv) source | `src/phase2/orchestrator.py` | `_AZNFS_PACKAGES_CSV_URL`, `_packages_csv_mentions_distro()` |
-| Add a Phase 3 test suite | `phase3/testsuites/`, `phase3/runbooks/`, `phase3/run_phase3.py` | `_BASE_RUNBOOK` |
+| **Add a package to validate** | `scripts/products.yaml` (+ a LISA suite) | see [#0](#0-how-to-add-a-package) |
+| Change a package's name / version series / scheme | `scripts/products.yaml` | `pmc_package`, `version_series`, `version_scheme` |
+| Change a package's supported distros | `scripts/products.yaml` | `support` |
+| Change a package's support-matrix (CSV) source | `scripts/products.yaml` | `support_matrix_url` |
+| Turn Phase 3 on/off for a package | `scripts/products.yaml` (or `PHASE3_PRODUCTS`) | `phase3_enabled` |
+| Change a package's Phase 3 suite | `scripts/products.yaml` + `phase3/testsuites/`, `phase3/runbooks/` | `runbook`, `runbook_vars` |
 | Change what Phase 2 hands to Phase 3 | `src/phase2/orchestrator.py` | `_make_lisa_job()` |
 | Exclude some offers / distros | `scripts/config.py` | `EXCLUDED_OFFER_SUBSTRINGS`, `EXCLUDED_DISTRO_PREFIXES` |
 | Change e-mail recipients | repo variable `NOTIFY_RECIPIENTS` (fallback in `config.py`) | - |
@@ -23,6 +24,32 @@ codebase. Paths are relative to the repo root.
 | Change the DB schema / states | `db/schema.sql`, `scripts/db_manager.py` | - |
 
 ---
+
+## 0. How to add a package
+
+Everything that differs between packages is one entry in
+**`scripts/products.yaml`** (loaded by `scripts/products.py`); the scan, PMC
+lookup, gates, DB, e-mail and VM provisioning are shared. The file's header
+documents every field. To add a package:
+
+1. **Collect from the owning team:** the PMC package name, the version series
+   and format (`0.3.458` = `dotted`, `1.0-12` = `version_release`), which
+   distros/versions it publishes for, where on PMC (Azure Linux sub-repos; RHEL
+   per minor or per major), and a LISA suite.
+2. **Add the entry** with `phase3_enabled: false`. Phase 1 starts handing its
+   distros to Phase 2, and Phase 2 reports it (to-Phase-3 / publish needed /
+   unsupported) without creating VMs. Check a manual run first:
+   `python -m src.phase2.run --from-db --products <name> --dry-run`.
+3. **Make sure every supported distro's publisher is scanned** (#1).
+4. **Add the suite and runbook** (#4) and point `runbook` / `runbook_vars` at
+   them. Bring it up with a manual Phase 3 run (`products` input, which sets
+   `PHASE3_PRODUCTS`), then set `phase3_enabled: true`.
+5. **Tag its Azure resources** with `created_by: <resource_tag>` so
+   `scripts/vm_janitor.py` sweeps what a crashed run leaves behind.
+
+Verdicts are stored per package: AzNFS in the `images` row's own columns, every
+other package in `image_validation` (see `docs/SCHEMA.md`). `db_manager`'s
+verdict functions take `product=` and hide the difference.
 
 ## 1. How to add more publishers
 
@@ -64,40 +91,26 @@ The prod URL is built in layers in `src/phase2/pmc_packages.py`:
   Override with the **`PROD_REPO_BASE`** repo variable to point at a different
   content server (e.g. a staging PMC) - no code change needed.
 - **Repo path:** `repo_base_url(distro, version)` -> `{base}/<distro>/<version>/prod/`.
-- **Package directory:** `aznfs_dir_url(distro, version, family)`:
-
-  ```python
-  def aznfs_dir_url(distro, version, family, base=PROD_BASE):
-      root = repo_base_url(distro, version, base)   # .../<distro>/<version>/prod/
-      if index_kind(family) == "yum":
-          return root + "Packages/a/"               # yum
-      return root + "pool/main/a/aznfs/"            # apt  <-- package dir here
-  ```
-
-  To query a different package, change the apt subdir (`pool/main/a/<name>/`) and
-  the yum path. The `<distro>` segment itself comes from `distro_map.yaml`
-  (see #1).
+- **Package directory:** `package_dir_url(distro, version, family, product=...)`
+  -> `pool/main/<p>/<pkg>/` (apt) or `Packages/<p>/` (yum), from the package's
+  `pmc_package`; `package_dir_urls()` adds the Azure Linux `<sub-repo>/<arch>/`
+  grid for the package's `nested_subrepos`. The `<distro>` segment comes from
+  `distro_map.yaml` (see #1); the `<version>` segment from `version_candidates()`,
+  which a package with `rhel_pocket: major` resolves to the RHEL major.
 
 ## 3. How to change the version format for "latest"
 
 PMC prod lists many lineages of a package side by side (e.g. aznfs `0.3.9` and
-`3.0.18`). "Latest" = numeric-max **within a tracked series**. In
-`src/phase2/pmc_packages.py`:
+`3.0.18`). "Latest" = the newest-published build **within the package's tracked
+series** (`version_series` in `scripts/products.yaml`: AzNFS `0.3`, azfilesauth
+`1.0`; empty = every version).
 
-```python
-AZNFS_SERIES = "0.3"        # AzNFS tracks 0.3.x ; azfilesauth would be "1.0"
-
-def in_series(version, series=AZNFS_SERIES):
-    # True when version's major.minor matches the series (0.3.458 in "0.3")
-    ...
-```
-
-- Change `AZNFS_SERIES` to switch lineage - e.g. `"1.0"` for azfilesauth (tracks
-  1.0.x), or `""`/`None` to mean "no series filter, pure numeric-max".
-- The picker itself (`max(..., key=version_tuple)` over files passing
-  `in_series`) does not change - only the series constant does.
-- `_AZNFS_VERSION_RE` and `file_arch()` parse the filename (`aznfs_<ver>_<arch>.deb`).
-  If the package name/prefix differs, update these too.
+- `version_scheme` says how a filename carries the version:
+  `dotted` (`aznfs-0.3.458-1.x86_64.rpm` -> `0.3.458`) or `version_release`
+  (`azfilesauth-1.0-12.el9.x86_64.rpm` -> `1.0-12`, where only the release moves).
+- `version_from_filename()`, `file_arch()` and `is_package_file()` in
+  `src/phase2/pmc_packages.py` build their regexes from the package name and
+  scheme; `version_tuple()` compares numerically, release included.
 
 ## 4. How to add more test suites (Phase 3)
 
@@ -108,31 +121,30 @@ A LISA suite is three pieces:
    assertion tags so the driver can attribute failures.
 2. **The runbook** - `phase3/runbooks/<name>_validation.yml`, referencing the new
    suite.
-3. **Wire it into the driver** - `phase3/run_phase3.py` currently hardcodes:
-
-   ```python
-   _BASE_RUNBOOK = _HERE / "runbooks" / "aznfs_validation.yml"
-   ...
-   cmd = ["lisa", "run", "-r", str(_BASE_RUNBOOK)] + _overrides(job, ...)
-   ```
-
-   To support more than one, select the runbook per job/package (e.g. from a
-   `job.product` field or a `{product: runbook}` map) instead of always using
-   `_BASE_RUNBOOK`.
+3. **Wire it to the package** - set `runbook` (path from the repo root) and
+   `runbook_vars` (the runbook's variable names for the package URL and expected
+   version) in `scripts/products.yaml`. `phase3/run_phase3.py` picks the runbook
+   per job (`runbook_for()`) and passes those variables (`_overrides()`).
+4. **Signal "could not test" correctly** - a failure whose message contains
+   `[Setup: infra]` (or another `_INFRA_RE` pattern in `run_phase3.py`) is
+   retried next run instead of recorded as a verdict.
 
 The verdict recording (`phase3/orchestrator/record_result.py`) and the one
 summary e-mail are suite-agnostic and need no change.
 
 
 ### 5. Change which distro versions are "supported"
-`src/phase2/orchestrator.py` -> `_SUPPORTED_UBUNTU/_RHEL/_ROCKY/_SLES` and
-`_is_aznfs_supported_distro()`. A distro outside these sets is marked
-`known_unsupported` at Gate 2.
+`scripts/products.yaml` -> the package's `support`, evaluated by
+`scripts/aznfs_support.py` (`is_supported_distro()`, `row_supported()`). A list
+is exact releases; `{min_minor: N}` / `{min_sp: N}` set minimums (the SLES
+service pack is read from the offer/SKU). Phase 1 hands Phase 2 only images some
+package supports, and each package is checked only on the images it supports.
 
 ### 6. Change the support-matrix (packages.csv) source
-`src/phase2/orchestrator.py` -> `_AZNFS_PACKAGES_CSV_URL` +
-`_packages_csv_mentions_distro()` (a live `requests.get` to the CSV). Point at a
-different matrix URL/parser for a different package.
+`scripts/products.yaml` -> `support_matrix_url`, read by
+`_packages_csv_mentions_distro()` in `src/phase2/orchestrator.py` to word the
+"package missing" e-mail. A package without one reports a missing build as
+"publish needed".
 
 ### 7. Exclude offers or distros from tracking
 `scripts/config.py`:
@@ -143,8 +155,10 @@ different matrix URL/parser for a different package.
 
 ### 8. Change what Phase 2 emits to Phase 3
 `src/phase2/orchestrator.py` -> `_make_lisa_job()` builds each job dict
-(`publisher, image, sku, version, region, arch, distro_label, aznfs_package_url,
-aznfs_version`). Add/rename fields here; Phase 3 (`run_phase3.py`) reads them.
+(`publisher, image, sku, version, region, arch, distro_label, product,
+package_url, package_version`, plus `aznfs_package_url, aznfs_version` on AzNFS
+jobs for older readers). Phase 3 reads them through `LisaJob` in
+`phase3/orchestrator/record_result.py`.
 
 ### 9. Change the schedule / trigger
 `.github/workflows/scan-marketplace.yml` -> `on.schedule.cron` (kept off the hour
@@ -168,7 +182,9 @@ re-queues any row found in that state.
 ```bash
 gh workflow run scan-marketplace.yml      # Phase 1 (accepts emit_backlog input)
 gh workflow run phase2-publish.yml        # Phase 2 (uses latest Phase 1 artifact)
+gh workflow run phase2-publish.yml -f products=azfilesauth   # one package only
 gh workflow run phase3-validate.yml       # Phase 3 (uses latest Phase 2 artifact)
+gh workflow run phase3-validate.yml -f products=azfilesauth  # bring up a package's suite
 ```
 
 ---
@@ -177,6 +193,8 @@ gh workflow run phase3-validate.yml       # Phase 3 (uses latest Phase 2 artifac
 
 ```
 scripts/                     Phase 1 + shared helpers
+  products.yaml / products.py  the packages validated (one entry each)
+  aznfs_support.py           evaluates each package's support rules
   config.py                  publishers, regions, exclusions, paths
   scan_marketplace.py        Phase 1 entry point + distro_label deriver
   db_manager.py              SQLite ops + validation states
