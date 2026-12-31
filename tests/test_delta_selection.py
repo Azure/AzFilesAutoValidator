@@ -59,3 +59,22 @@ def test_architectures_stay_separate():
 
 def test_nothing_changed_hands_over_nothing():
     assert scan_marketplace.best_images_for_changed([], [_PLAIN]) == []
+
+
+def test_releases_packages_support_differently_get_a_representative_each():
+    # SLES 15 SP5 and SP6 share the label "SLES 15", but only SP6 is in the
+    # azfilesauth matrix; one representative for both could hide SP6 from it.
+    sp5 = _row("sles-15-sp5", "gen2", "2026.9.1", label="SLES 15", arch="x86_64")
+    sp6 = _row("sles-15-sp6", "gen2", "2026.1.1", label="SLES 15", arch="x86_64")
+
+    picked = scan_marketplace.dedup_backlog([sp5, sp6])
+
+    assert sorted(r["image"] for r in picked) == ["sles-15-sp5", "sles-15-sp6"]
+
+
+def test_a_release_is_still_to_validate_while_any_package_has_not_validated_it():
+    done = {**_PLAIN, "id": 1, "validated": "known_supported"}
+    pending = {**_PLAIN, "id": 1, "validated": "unknown"}
+
+    assert scan_marketplace.unvalidated_for_any({"aznfs": [done], "azfilesauth": [pending]}) == [done]
+    assert scan_marketplace.unvalidated_for_any({"aznfs": [done], "azfilesauth": [done]}) == []

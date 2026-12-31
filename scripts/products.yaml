@@ -1,0 +1,84 @@
+# The Linux client packages this pipeline validates, one entry per package.
+#
+# Everything that differs between packages lives here; the scan, PMC repo
+# lookup, VM provisioning, DB and e-mail code are shared. See
+# docs/MODIFYING-THE-CODE.md -> "How to add a package".
+#
+# Fields:
+#   display_name        name used in logs, e-mail subjects and reports
+#   enabled             false = ignored everywhere (kept for history)
+#   pmc_package         package name on packages.microsoft.com
+#   version_series      tracked major.minor lineage; only these builds count
+#   version_scheme      dotted          -> "0.3.458" (an rpm "-1" release is ignored)
+#                       version_release -> "1.0-12" (only the release number moves)
+#   nested_subrepos     Azure Linux sub-repos to search (azurelinux/<v>/prod/<sub>/<arch>/)
+#   rhel_pocket         exact -> RHEL 8.1 resolves only to rhel/8.1
+#                       major -> any RHEL 9.x resolves to rhel/9 (and rhel/9.0)
+#   support_matrix_url  CSV listing the distros the team publishes for, used to
+#                       word the "package missing" e-mail; null = no such file
+#   flag_missing_arch   report "build missing for <arch>" when another arch has a
+#                       newer build in the same repo
+#   phase3_enabled      false = Phase 2 reports only; no VM is created
+#   runbook             LISA runbook for Phase 3 (relative to the repo root)
+#   runbook_vars        runbook variable names for the package URL / version
+#   resource_tag        `created_by` tag on the resource groups Phase 3 creates
+#   support             distro releases in scope. Per family, either a list of
+#                       exact releases ("9.0" also accepts the bare "9"), or a
+#                       map major -> {min_minor: N} / {min_sp: N}. min_minor
+#                       accepts the bare major (the rolling image) and minors >= N;
+#                       min_sp reads the SLES service pack from the offer/SKU.
+#                       Families: Ubuntu, Debian, RHEL, Rocky, SUSE, Azure Linux.
+#                       Quote every version: YAML would turn 24.10 into 24.1.
+
+products:
+  aznfs:
+    display_name: AzNFS
+    enabled: true
+    pmc_package: aznfs
+    version_series: "0.3"
+    version_scheme: dotted
+    nested_subrepos: [base, ms-oss, extended, cloud-native, ms-non-oss]
+    rhel_pocket: exact
+    support_matrix_url: https://raw.githubusercontent.com/Azure/AZNFS-mount/main/packages.csv
+    flag_missing_arch: false
+    phase3_enabled: true
+    runbook: phase3/runbooks/aznfs_validation.yml
+    runbook_vars: {package_url: aznfs_package_url, expected_version: aznfs_expected_version}
+    resource_tag: aznfs-phase3
+    # Mirrors the publish targets in AZNFS-mount/packages.csv, minus the EOL
+    # CentOS entries, which Phase 1 drops upstream anyway.
+    support:
+      Ubuntu: ["18.04", "20.04", "22.04", "24.04", "26.04"]
+      RHEL: ["7.0", "7.3", "8.0", "9.0", "10.0"]
+      Rocky: ["8.0", "9.0"]
+      SUSE: ["15", "16"]
+      Debian: ["13"]
+      Azure Linux: ["3.0", "4.0"]
+
+  azfilesauth:
+    display_name: Azure Files Authenticator
+    enabled: true
+    pmc_package: azfilesauth
+    version_series: "1.0"
+    version_scheme: version_release
+    # Published only to azurelinux-3.0-prod-ms-oss-<arch>-yum (AzFilesAuthenticator
+    # deploy/EV2_PMC/.../start.sh).
+    nested_subrepos: [ms-oss]
+    # Installed on RHEL 9.6+/10.1+ from rhel/${VERSION_ID%%.*} (its README).
+    rhel_pocket: major
+    support_matrix_url: null
+    flag_missing_arch: true
+    # Report-only until the LISA suite has been brought up on real VMs and the
+    # runner identity can create role assignments (docs/AZFILESAUTH-ONBOARDING-PLAN.md).
+    phase3_enabled: false
+    runbook: phase3/runbooks/azfilesauth_validation.yml
+    runbook_vars: {package_url: package_url, expected_version: expected_version}
+    resource_tag: azfilesauth-phase3
+    support:
+      Ubuntu: ["22.04", "24.04"]
+      RHEL:
+        "9": {min_minor: 6}
+        "10": {min_minor: 1}
+      SUSE:
+        "15": {min_sp: 6}
+      Azure Linux: ["3.0"]

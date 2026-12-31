@@ -17,6 +17,10 @@ on:
         description: "Comma-separated distro_label allow-list (empty = all). e.g. 'Ubuntu 22.04,RHEL 9'"
         required: false
         default: ""
+      products:
+        description: "Comma-separated packages from scripts/products.yaml (empty = every enabled one). e.g. 'azfilesauth'"
+        required: false
+        default: ""
 
 # Serialize on the shared SQLite DB cache. Phase 2 AND Phase 3 both mutate
 # marketplace.db, so they must run one-at-a-time under ONE concurrency group to
@@ -160,6 +164,10 @@ jobs:
           # --- Paths ---
           # DB_PATH comes from the "Locate the shared database" step via
           # $GITHUB_ENV; setting it here would override that.
+          # Passed through env, not inlined into the script, so the input text
+          # is never executed as shell.
+          PRODUCTS_INPUT: ${{ inputs.products }}
+          PRODUCTS_VAR: ${{ vars.PHASE2_PRODUCTS }}
         run: |
           # Distro allow-list: the manual workflow_dispatch input wins; otherwise
           # fall back to the PHASE2_DISTROS repo variable so the automatic
@@ -179,7 +187,10 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.distros }}" ]; then
             FROM_DB="--from-db"
           fi
-          python -m src.phase2.run --input output/needs_validation.json --output output/lisa_jobs.json --distros "$DISTROS" $FROM_DB
+          # Packages to check: the manual input wins, then the PHASE2_PRODUCTS
+          # repo variable; empty = every package enabled in scripts/products.yaml.
+          PRODUCTS="${PRODUCTS_INPUT:-${PRODUCTS_VAR:-}}"
+          python -m src.phase2.run --input output/needs_validation.json --output output/lisa_jobs.json --distros "$DISTROS" --products "$PRODUCTS" $FROM_DB
 
       # ----------------------------------------------------------------
       # 6. Upload the Phase 3 hand-off (LISA jobs) as an artifact.

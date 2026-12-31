@@ -160,3 +160,81 @@ def test_retired_state_cannot_be_written(tmp_path):
     ident = ("RedHat", "RHEL", "9-lvm", "eastus", "x86_64")
     with pytest.raises(ValueError):
         db_manager.set_validation_state(db, ident, "pending_validation")
+
+
+# ---------------------------------------------------------------------------
+# Per-package verdicts: AzNFS on the images row, others in image_validation
+# ---------------------------------------------------------------------------
+_IDENT = ("Canonical", "ubuntu-22_04-lts", "server", "eastus", "x86_64")
+
+
+def _db_with_image(tmp_path):
+    db = str(tmp_path / "m.db")
+    db_manager.initialize(db, "db/schema.sql")
+    db_manager.check_and_upsert(db, *_IDENT[:3], "22.04.1", _IDENT[3], _IDENT[4],
+                                "apt", "Ubuntu 22.04")
+    return db
+
+
+def test_each_package_keeps_its_own_verdict(tmp_path):
+    db = _db_with_image(tmp_path)
+    db_manager.set_validation_state(db, _IDENT, "known_supported", last_validated_version="0.3.458")
+    db_manager.set_validation_state(db, _IDENT, "known_unsupported", reason="no build",
+                                    verdict_source="gate", product="azfilesauth")
+
+    aznfs = db_manager.get_image_record(db, *_IDENT)
+    afa = db_manager.get_image_record(db, *_IDENT, product="azfilesauth")
+
+    assert (aznfs["validated"], aznfs["last_validated_version"]) == ("known_supported", "0.3.458")
+    assert (afa["validated"], afa["reason"], afa["verdict_source"]) == (
+        "known_unsupported", "no build", "gate")
+    assert afa["last_validated_version"] == ""   # not AzNFS's
+
+
+def test_a_package_with_no_row_reads_as_unknown(tmp_path):
+    db = _db_with_image(tmp_path)
+    db_manager.set_validation_state(db, _IDENT, "known_supported")
+
+    assert [r["sku"] for r in db_manager.get_rows_by_state(db, "unknown", "azfilesauth")] == ["server"]
+    assert db_manager.get_rows_by_state(db, "known_supported", "azfilesauth") == []
+
+
+def test_probe_failure_and_reset_stay_within_one_package(tmp_path):
+    db = _db_with_image(tmp_path)
+    db_manager.set_validation_state(db, _IDENT, "known_supported")
+    db_manager.set_validation_state(db, _IDENT, "known_supported", product="azfilesauth")
+    assert db_manager.mark_probe_failed(db, _IDENT, product="azfilesauth")
+    assert [r["sku"] for r in db_manager.get_rows_by_verdict_source(
+        db, "probe_error", "azfilesauth")] == ["server"]
+    assert db_manager.get_rows_by_verdict_source(db, "probe_error") == []
+
+    assert db_manager.reset_validation_to_unknown(db, product="azfilesauth") == 1
+
+    assert db_manager.get_image_record(db, *_IDENT, product="azfilesauth")["validated"] == "unknown"
+    assert db_manager.get_image_record(db, *_IDENT)["validated"] == "known_supported"
+
+
+def test_full_reset_clears_every_package(tmp_path):
+    db = _db_with_image(tmp_path)
+    db_manager.set_validation_state(db, _IDENT, "known_supported")
+    db_manager.set_validation_state(db, _IDENT, "known_supported", product="azfilesauth")
+
+    db_manager.reset_validation_to_unknown(db)
+
+    assert db_manager.get_image_record(db, *_IDENT)["validated"] == "unknown"
+    assert db_manager.get_image_record(db, *_IDENT, product="azfilesauth")["validated"] == "unknown"
+
+
+def test_an_existing_database_gains_the_table_and_keeps_its_verdicts(tmp_path):
+    db = _db_with_image(tmp_path)
+    db_manager.set_validation_state(db, _IDENT, "known_supported")
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE image_validation")   # a database from before packages
+    conn.commit()
+    conn.close()
+
+    db_manager.initialize(db, "db/schema.sql")
+    db_manager.set_validation_state(db, _IDENT, "known_unsupported", product="azfilesauth")
+
+    assert db_manager.get_image_record(db, *_IDENT)["validated"] == "known_supported"
+    assert db_manager.get_image_record(db, *_IDENT, product="azfilesauth")["validated"] == "known_unsupported"

@@ -5,9 +5,12 @@ from datetime import timezone
 import pytest
 import requests
 
+import products
 from src.phase2.pmc_packages import (
     _parse_index_time,
     aznfs_dir_urls,
+    package_dir_urls,
+    uses_major_pocket,
     AZNFS_SERIES,
     ProbeError,
     ProdPackageIndex,
@@ -510,3 +513,78 @@ def test_azure_linux_with_no_packages_anywhere_is_empty_not_an_error():
     idx = ProdPackageIndex(base_url=BASE, session=_FakeSession({}))
 
     assert idx.list_packages("azurelinux", "3.0", "yum") == []
+
+
+# ---------------------------------------------------------------------------
+# azfilesauth: a second package with a version-release scheme
+# ---------------------------------------------------------------------------
+AFA = products.get("azfilesauth")
+
+
+@pytest.mark.parametrize("name, family, version, arch", [
+    ("azfilesauth_1.0-12_amd64.deb", "apt", "1.0-12", "amd64"),
+    ("azfilesauth_1.0-9_arm64.deb", "apt", "1.0-9", "arm64"),
+    ("azfilesauth-1.0-12.el9.x86_64.rpm", "yum", "1.0-12", "x86_64"),
+    ("azfilesauth-1.0-12.azl3.aarch64.rpm", "yum", "1.0-12", "aarch64"),
+    ("azfilesauth-1.0-12.x86_64.rpm", "yum", "1.0-12", "x86_64"),  # SLES: no dist tag
+])
+def test_azfilesauth_filenames_keep_the_release(name, family, version, arch):
+    # Every build is version 1.0; only the release moves. Dropping it would make
+    # every build look identical and no new one would ever be validated.
+    assert version_from_filename(name, AFA) == version
+    assert file_arch(name, family, AFA) == arch
+
+
+def test_release_numbers_compare_numerically():
+    assert version_tuple("1.0-12") > version_tuple("1.0-9") > version_tuple("1.0-1")
+    assert in_series("1.0-12", AFA.version_series)
+    assert not in_series("1.1-1", AFA.version_series)
+
+
+def test_packages_sharing_a_yum_dir_only_see_their_own_files():
+    page = """
+<a href="aznfs-0.3.2-1.x86_64.rpm">aznfs-0.3.2-1.x86_64.rpm</a>
+<a href="azfilesauth-1.0-12.el9.x86_64.rpm">azfilesauth-1.0-12.el9.x86_64.rpm</a>
+<a href="azfilesauth-debuginfo-1.0-12.el9.x86_64.rpm">debuginfo</a>
+"""
+    sess = _FakeSession({f"{BASE}/rhel/9/prod/Packages/a/": _Resp(page)})
+    idx = ProdPackageIndex(base_url=BASE, session=sess)
+    assert idx.list_packages("rhel", "9", "yum") == ["aznfs-0.3.2-1.x86_64.rpm"]
+    assert idx.list_packages("rhel", "9", "yum", AFA) == ["azfilesauth-1.0-12.el9.x86_64.rpm"]
+
+
+def test_deb_pool_dir_is_named_after_the_package():
+    assert package_dir_urls("ubuntu", "22.04", "apt", BASE, AFA) == [
+        f"{BASE}/ubuntu/22.04/prod/pool/main/a/azfilesauth/"]
+
+
+def test_azure_linux_download_url_points_at_the_sub_repo_it_was_listed_in():
+    # A flat Packages/a/ URL does not exist on Azure Linux; the job must carry
+    # the ms-oss/<arch> directory the file was actually found in.
+    x86 = f"{BASE}/azurelinux/3.0/prod/ms-oss/x86_64/Packages/a/"
+    sess = _FakeSession({x86: _Resp(
+        '<a href="azfilesauth-1.0-12.azl3.x86_64.rpm">x</a>')})
+    idx = ProdPackageIndex(base_url=BASE, session=sess)
+
+    files = idx.list_packages("azurelinux", "3.0", "yum", AFA)
+
+    assert files == ["azfilesauth-1.0-12.azl3.x86_64.rpm"]
+    assert idx.package_url("azurelinux", "3.0", "yum", files[0], AFA) == x86 + files[0]
+    # Only the sub-repo azfilesauth publishes to is searched.
+    assert all("/ms-oss/" in u for u in sess.requested)
+
+
+def test_rhel_minor_uses_the_major_pocket_only_for_packages_that_ask_for_it():
+    assert uses_major_pocket("rhel", AFA)
+    assert not uses_major_pocket("rhel", products.get("aznfs"))
+    assert not uses_major_pocket("ubuntu", AFA)
+    assert version_candidates("RHEL 9.6", major_only=True) == ["9", "9.0"]
+    assert version_candidates("RHEL 9.6") == ["9.6"]
+
+
+def test_one_pocket_probe_serves_every_package():
+    sess = _FakeSession({f"{BASE}/rhel/9/prod/": _Resp("ok")})
+    idx = ProdPackageIndex(base_url=BASE, session=sess)
+    assert idx.resolve_repo("rhel", ["9"]) == "9"
+    assert idx.resolve_repo("rhel", ["9"]) == "9"
+    assert sess.requested.count(f"{BASE}/rhel/9/prod/") == 1

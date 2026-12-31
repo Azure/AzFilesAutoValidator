@@ -6,7 +6,8 @@ that fails, and this handles both:
 
 * **No RG pinned** (the normal setup): LISA makes one group per environment and
   deletes it at the end. If it dies first the group is orphaned, so this sweeps
-  the groups tagged ``created_by=aznfs-phase3`` that outlived their run.
+  the groups tagged ``created_by=<package>-phase3`` (``resource_tag`` in
+  products.yaml, e.g. aznfs-phase3) that outlived their run.
 * **An RG pinned** in the runbook: LISA deliberately skips deletion
   (``platform_.py``: "skipped to delete resource group ... as it's specified in
   runbook") and has no per-resource fallback, so every VM survives. That is how
@@ -29,6 +30,8 @@ import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 
+import products
+
 logger = logging.getLogger(__name__)
 
 # LISA's per-environment NFS storage accounts (features.py: STORAGE_ACCOUNT_PREFIX
@@ -42,10 +45,13 @@ STORAGE_PREFIX = "lisasc"
 # chars -- which cannot match this, since it would need a 3-char location.
 SHARED_STORAGE_RE = re.compile(r"^lisas[a-z0-9]{4,11}[0-9a-f]{8}$")
 
-# Applied by the runbook to every resource group LISA creates for us, so an
+# Applied by each package's runbook to every resource group LISA creates for
+# us (and by the azfilesauth suite to the storage accounts it creates), so an
 # orphan can be identified without guessing from its name.
 OWNER_TAG = "created_by"
 OWNER_VALUE = "aznfs-phase3"
+OWNER_VALUES = tuple(dict.fromkeys(
+    [OWNER_VALUE] + [p.resource_tag for p in products.enabled() if p.resource_tag]))
 
 
 def _az(*args: str) -> object:
@@ -175,10 +181,14 @@ def _delete_orphans(resource_group: str,
     failures += f
 
     if not detached_only:
+        # LISA's transient NFS accounts, plus the SMB accounts a package suite
+        # creates itself (tagged with that package's owner value).
         accounts = _az("storage", "account", "list", "-g", resource_group,
-                       "--query", f"[?starts_with(name, '{STORAGE_PREFIX}')]"
-                                  ".{name:name, id:id}") or []
-        ids = [a["id"] for a in accounts if not SHARED_STORAGE_RE.match(a["name"])]
+                       "--query", "[].{name:name, id:id, owner:tags.created_by}") or []
+        ids = [a["id"] for a in accounts
+               if (a.get("owner") in OWNER_VALUES
+                   or (a["name"].startswith(STORAGE_PREFIX)
+                       and not SHARED_STORAGE_RE.match(a["name"])))]
         removed["storage"], f = _delete_each(
             "storage account", ids, "storage", "account", "delete", "--yes")
         failures += f
@@ -200,9 +210,11 @@ def orphan_groups(older_than_hours: float) -> list[str]:
     Age is taken from the newest VM inside, because resource groups carry no
     creation timestamp. A group with no VMs left is treated as sweepable.
     """
-    listed = _az("group", "list", "--tag", f"{OWNER_TAG}={OWNER_VALUE}",
-                 "--query", "[].{name:name,state:properties.provisioningState}") or []
-    groups = []
+    listed = []
+    for value in OWNER_VALUES:
+        listed += _az("group", "list", "--tag", f"{OWNER_TAG}={value}",
+                      "--query", "[].{name:name,state:properties.provisioningState}") or []
+    groups: list[str] = []
     for g in listed:
         # Deleting groups out of an unexpected payload is worse than skipping
         # it, so anything not shaped like {name, state} is left alone and named.
@@ -212,7 +224,8 @@ def orphan_groups(older_than_hours: float) -> list[str]:
         if (g.get("state") or "") == "Deleting":
             logger.info("Skipping %s: Azure is already deleting it", g["name"])
             continue
-        groups.append(g["name"])
+        if g["name"] not in groups:
+            groups.append(g["name"])
     if older_than_hours <= 0:
         return sorted(groups)
 
@@ -245,7 +258,7 @@ def sweep_orphan_groups(older_than_hours: float, dry_run: bool = False) -> dict:
     """
     victims = orphan_groups(older_than_hours)
     logger.info("%d orphaned resource group(s) tagged %s=%s",
-                len(victims), OWNER_TAG, OWNER_VALUE)
+                len(victims), OWNER_TAG, "|".join(OWNER_VALUES))
     if dry_run:
         for name in victims:
             logger.info("  would delete resource group %s", name)
@@ -354,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     scope = (f"resource group {args.resource_group}" if args.resource_group
-             else f"the groups tagged {OWNER_TAG}={OWNER_VALUE}")
+             else f"the groups tagged {OWNER_TAG}={'|'.join(OWNER_VALUES)}")
     try:
         if args.resource_group:
             result = sweep(args.resource_group, args.older_than_hours, args.dry_run)
@@ -413,7 +426,7 @@ def _alert(scope: str, detail: str) -> None:
     try:
         import notifier
         notifier.notify(
-            subject=f"[AzNFS pipeline] Phase 3 VM cleanup needs attention ({scope})",
+            subject=f"[AzFiles validation pipeline] Phase 3 VM cleanup needs attention ({scope})",
             plain=(f"Phase 3 leaves Azure resources behind unless they are swept, and "
                    f"{detail}.\n\nCheck {scope}: every VM left running is billed "
                    f"until it is removed."),

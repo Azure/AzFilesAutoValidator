@@ -119,7 +119,7 @@ def main() -> int:
         return 0
     body = "\n".join(f"- {g}" for g in gaps)
     logger.error("chain gap(s) detected:\n%s", body)
-    notifier.notify("[AzNFS pipeline] broken phase hand-off", body)
+    notifier.notify("[AzFiles validation pipeline] broken phase hand-off", body)
     return 0
 
 

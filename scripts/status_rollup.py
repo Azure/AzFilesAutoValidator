@@ -85,7 +85,8 @@ def group_skus_by_reason(skus: list[dict]) -> list[tuple[str, list[dict]]]:
     return sorted(groups.items(), key=lambda kv: kv[0])
 
 
-def buckets_by_state(records: list[dict], in_scope_only: bool = True) -> dict[str, list[dict]]:
+def buckets_by_state(records: list[dict], in_scope_only: bool = True,
+                     product=None) -> dict[str, list[dict]]:
     """Group tracked images into per-validation-state buckets for the monthly reminder.
 
     Buckets are ``known_supported`` / ``known_unsupported`` / ``pending_publish``
@@ -96,7 +97,10 @@ def buckets_by_state(records: list[dict], in_scope_only: bool = True) -> dict[st
     several. Every SKU stays under ``skus`` with its own state, so a group whose
     SKUs disagree is still inspectable. Returns {state: [distro,...]}.
 
-    Distros outside the AzNFS support matrix are dropped by default: they are
+    ``records`` must carry ``product``'s verdicts (``db_manager.get_all_records(
+    db, product)``); ``product`` defaults to AzNFS.
+
+    Distros outside the package's support matrix are dropped by default: they are
     scanned and stored, but never handed to Phase 2/3, so reporting them as
     'not yet validated' promises a backlog that does not exist and buries the
     releases that genuinely are pending. Filtering here rather than in each
@@ -118,8 +122,7 @@ def buckets_by_state(records: list[dict], in_scope_only: bool = True) -> dict[st
         # this rollup, and one of them forgetting a filter is exactly how the
         # page and the e-mail came to disagree.
         records = exclude_distros(records, prefixes_from_env())
-        records = [r for r in records
-                   if aznfs_support.is_supported_distro(r.get("distro_label", ""))]
+        records = [r for r in records if aznfs_support.row_supported(r, product)]
 
     # Keyed on (release, architecture) -- the unit Phase 2 and Phase 3 validate.
     # The bucket comes from the ONE SKU the pipeline would actually pick, not
@@ -176,3 +179,10 @@ def buckets_by_state(records: list[dict], in_scope_only: bool = True) -> dict[st
     for st in buckets:
         buckets[st].sort(key=lambda d: (d["distro_label"], d["architecture"]))
     return buckets
+
+
+def buckets_for_product(db_path: str, product, in_scope_only: bool = True) -> dict[str, list[dict]]:
+    """:func:`buckets_by_state` for one package, read straight from the DB."""
+    name = getattr(product, "name", product) or db_manager.LEGACY_PRODUCT
+    return buckets_by_state(db_manager.get_all_records(db_path, name),
+                            in_scope_only=in_scope_only, product=name)

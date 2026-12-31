@@ -11,6 +11,11 @@ on:
     types: [completed]
   workflow_dispatch:
     # Manual trigger: re-run validation against the latest Phase 2 hand-off.
+    inputs:
+      products:
+        description: "Packages to validate, overriding phase3_enabled in scripts/products.yaml (empty = the enabled ones). e.g. 'azfilesauth'"
+        required: false
+        default: ""
 
 # IMPORTANT: shared with Phase 2. Phase 2 AND Phase 3 both mutate the same
 # marketplace.db cache, so they MUST serialize under ONE concurrency group to
@@ -235,6 +240,9 @@ jobs:
           PHASE3_RESOURCE_GROUP: ${{ vars.PHASE3_RESOURCE_GROUP }}
           # Region for the pinned RG (must match the runbook's `location`).
           PHASE3_LOCATION: ${{ vars.PHASE3_LOCATION }}
+          # Packages Phase 3 creates VMs for. Empty = those with phase3_enabled
+          # in scripts/products.yaml; the manual input wins, then the repo variable.
+          PHASE3_PRODUCTS: ${{ inputs.products || vars.PHASE3_PRODUCTS }}
         run: |
           set -euo pipefail
           # No jobs file (e.g. Phase 2 emitted none) -> nothing to validate.

@@ -13,6 +13,9 @@ e-mail listing every distro and -- for the failures -- which tier/step failed.
 
 The DB row is matched on the SAME 5-key identity Phase 1/Phase 2 use
 (publisher, image, sku, region, architecture) so the update actually lands.
+Each job is for one package (``LisaJob.product``, scripts/products.yaml); AzNFS
+verdicts are written to the ``images`` row itself, every other package's to
+``image_validation`` through db_manager.
 """
 
 import json
@@ -28,6 +31,17 @@ from typing import Dict, List, Tuple
 from . import config
 
 logger = logging.getLogger(__name__)
+
+try:
+    import db_manager
+    import products
+except ModuleNotFoundError:
+    # scripts/ is on PYTHONPATH in CI but not when only the repo root is. Put it
+    # on the path rather than importing as scripts.*: these helpers import each
+    # other by bare name, so the package spelling only moves the failure.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
+    import db_manager
+    import products
 
 # Marks a verdict as VM-tested, so Phase 2 leaves it alone instead of
 # re-provisioning the distro on every run.
@@ -48,8 +62,11 @@ class LisaJob:
 
     The image identity fields (publisher/image/sku/region/arch) match the Phase 1
     ``images`` table so the DB row can be updated. ``version`` is the marketplace
-    image version used to build the URN for LISA. ``aznfs_package_url`` is the
-    published package Phase 3 installs; ``aznfs_version`` is asserted in Tier 1/3.
+    image version used to build the URN for LISA. ``product`` is the package
+    under test; ``package_url`` is the published package Phase 3 installs and
+    ``package_version`` is asserted in Tier 1/3. ``aznfs_package_url`` /
+    ``aznfs_version`` are the same pair under their pre-package names: an AzNFS
+    job carries both, and a job file that predates packages carries only them.
     ``failure_reason`` is filled by the driver (the failing tier) on a LISA fail.
     """
 
@@ -66,6 +83,25 @@ class LisaJob:
     failure_reason: str = ""
     logs_url: str = ""
     infra_error: bool = False
+    product: str = ""
+    package_url: str = ""
+    package_version: str = ""
+
+    def __post_init__(self) -> None:
+        self.product = self.product or products.LEGACY
+        self.package_url = self.package_url or self.aznfs_package_url
+        self.package_version = self.package_version or self.aznfs_version
+        if self.product == products.LEGACY:
+            self.aznfs_package_url = self.aznfs_package_url or self.package_url
+            self.aznfs_version = self.aznfs_version or self.package_version
+
+    @property
+    def package_name(self) -> str:
+        """Display name of the package under test."""
+        try:
+            return products.get(self.product).display_name
+        except KeyError:
+            return self.product
 
     def image_key(self) -> Dict[str, str]:
         # The 5-key identity Phase 1/Phase 2 use (NOT version; WITH architecture).
@@ -125,6 +161,7 @@ def _record_validation(
     last_validated_version: str | None = None,
     last_regressed_version: str | None = None,
     last_validated_image_version: str | None = None,
+    product: str = products.LEGACY,
 ) -> None:
     """Set validated + last_validated (+ reason) on the matching images row.
 
@@ -141,8 +178,22 @@ def _record_validation(
     records a newer package that FAILED on an already-supported distro (set on
     regression, "" to clear on a pass). Leave any of them None to preserve the
     stored value.
+
+    ``product`` is the package the verdict is for (default AzNFS).
     """
     now = _now_iso()
+    if product != products.LEGACY:
+        cols = {"validated": validated, "last_validated": now, "last_checked": now,
+                "reason": reason, "verdict_source": LISA_VERDICT}
+        for col, value in (("last_validated_version", last_validated_version),
+                           ("last_regressed_version", last_regressed_version),
+                           ("last_validated_image_version", last_validated_image_version)):
+            if value is not None:
+                cols[col] = value
+        if not db_manager.upsert_product_verdict(config.DB_PATH, _identity(image_key),
+                                                 product, **cols):
+            logger.warning("no images row matched %s (%s, state=%s)", image_key, product, validated)
+        return
     conn = sqlite3.connect(config.DB_PATH)
     try:
         _ensure_phase3_columns(conn)
@@ -181,9 +232,22 @@ def _record_validation(
         conn.close()
 
 
-def _current_validation(image_key: Dict[str, str]) -> Tuple[str, str, str]:
+def _identity(image_key: Dict[str, str]) -> Tuple[str, str, str, str, str]:
+    return (image_key["publisher"], image_key["image"], image_key["sku"],
+            image_key["region"], image_key["architecture"])
+
+
+def _current_validation(image_key: Dict[str, str],
+                        product: str = products.LEGACY) -> Tuple[str, str, str]:
     """Return (validated, last_validated_version, last_validated_image_version)
-    for the row, ("", "", "") if none."""
+    for the row and package, ("", "", "") if none."""
+    if product != products.LEGACY:
+        rec = db_manager.get_image_record(config.DB_PATH, *_identity(image_key),
+                                          product=product)
+        if not rec:
+            return ("", "", "")
+        return (rec.get("validated") or "", rec.get("last_validated_version") or "",
+                rec.get("last_validated_image_version") or "")
     conn = sqlite3.connect(config.DB_PATH)
     try:
         _ensure_phase3_columns(conn)
@@ -263,7 +327,7 @@ _COVERAGE_TITLES = {
 }
 
 
-def _coverage_rows() -> List[Dict[str, str]]:
+def _coverage_rows(product=None) -> List[Dict[str, str]]:
     """Every in-matrix release/arch and where it currently stands.
 
     A run only validates the releases handed to it, so its own tables say
@@ -274,26 +338,15 @@ def _coverage_rows() -> List[Dict[str, str]]:
     Built from the same rollup the status page and the monthly digest use, so
     the three cannot disagree about a distro's state.
     """
+    product = product or products.get()
     try:
         import status_rollup
-        import db_manager
     except ModuleNotFoundError:
-        # scripts/ is on PYTHONPATH in CI but not when only the repo root is.
-        # Put it on the path rather than importing as scripts.*: these helpers
-        # import each other by bare name, so the package spelling only moves the
-        # failure one level down.
-        scripts_dir = str(pathlib.Path(__file__).resolve().parents[2] / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        try:
-            import status_rollup
-            import db_manager
-        except ModuleNotFoundError:
-            logger.warning("Phase 1 helpers unavailable; skipping the coverage table")
-            return []
+        logger.warning("Phase 1 helpers unavailable; skipping the coverage table")
+        return []
     try:
         buckets = status_rollup.buckets_by_state(
-            db_manager.get_all_records(config.DB_PATH)
+            db_manager.get_all_records(config.DB_PATH, product.name), product=product.name
         )
     except Exception:
         logger.exception("could not build the coverage table")
@@ -303,6 +356,7 @@ def _coverage_rows() -> List[Dict[str, str]]:
     for state, entries in buckets.items():
         for d in entries:
             rows.append({
+                "product": product.display_name,
                 "label": d.get("distro_label", ""),
                 "arch": d.get("architecture", ""),
                 "status": _COVERAGE_TITLES.get(state, state),
@@ -313,29 +367,43 @@ def _coverage_rows() -> List[Dict[str, str]]:
     return rows
 
 
+MULTI_PACKAGE_TAG = "AzFiles packages"
+
+
 def _send_summary(
     processed: int,
     supported: List[Dict[str, str]],
     unsupported: List[Dict[str, str]],
     regressions: List[Dict[str, str]] | None = None,
     infra_errors: List[Dict[str, str]] | None = None,
+    packages: List["products.Product"] | None = None,
 ) -> None:
-    """The single end-of-run e-mail: pass / fail (+ package/image-regression) tables."""
+    """The single end-of-run e-mail: pass / fail (+ package/image-regression) tables.
+
+    ``packages`` are the packages the run validated (default AzNFS). With more
+    than one, every table gains a Package column.
+    """
     regressions = regressions or []
     infra_errors = infra_errors or []
-    coverage = _coverage_rows()
+    packages = packages or [products.get()]
+    coverage = [row for p in packages for row in _coverage_rows(p)]
+    multi = len(packages) > 1
+    tag = MULTI_PACKAGE_TAG if multi else packages[0].display_name
     reg_subject = f", {len(regressions)} regressed" if regressions else ""
     infra_subject = f", {len(infra_errors)} untestable" if infra_errors else ""
     subject = (
-        f"[AzNFS Phase 3] validation summary: {len(supported)} supported, "
+        f"[{tag} Phase 3] validation summary: {len(supported)} supported, "
         f"{len(unsupported)} unsupported{reg_subject}{infra_subject} (of {processed})"
     )
+
+    pkg_key = ["product"] if multi else []
+    pkg_col = [("product", "Package")] if multi else []
 
     def _plain(rows, keys):
         if not rows:
             return "  (none)"
         return "\n".join(
-            "  - " + " | ".join(f"{k}={r.get(k, '')}" for k in keys) for r in rows
+            "  - " + " | ".join(f"{k}={r.get(k, '')}" for k in pkg_key + keys) for r in rows
         )
 
     plain = (
@@ -344,7 +412,7 @@ def _send_summary(
         f"{_plain(supported, ['label', 'arch'])}\n\n"
         f"b) Validation fails (kept in known_unsupported) ({len(unsupported)}):\n"
         f"{_plain(unsupported, ['label', 'arch', 'urn', 'logs_url', 'reason'])}\n\n"
-        f"c) Regressions (newer AzNFS or new image failed; kept known_supported) ({len(regressions)}):\n"
+        f"c) Regressions (newer {tag} or new image failed; kept known_supported) ({len(regressions)}):\n"
         f"{_plain(regressions, ['label', 'arch', 'urn', 'logs_url', 'reason'])}\n\n"
         f"d) Could NOT be tested -- infrastructure, no verdict recorded, will retry ({len(infra_errors)}):\n"
         f"{_plain(infra_errors, ['label', 'arch', 'urn', 'logs_url', 'reason'])}\n\n"
@@ -359,12 +427,12 @@ def _send_summary(
         f"<b>{len(regressions)}</b> regressed, <b>{len(infra_errors)}</b> untestable.</p>"
         + _table_html(
             f"a) Validation successful (known_supported) ({len(supported)})",
-            [("label", "Distro"), ("arch", "Arch")],
+            pkg_col + [("label", "Distro"), ("arch", "Arch")],
             supported,
         )
         + _table_html(
             f"b) Validation fails (kept in known_unsupported) ({len(unsupported)})",
-            [
+            pkg_col + [
                 ("label", "Distro"),
                 ("arch", "Arch"),
                 ("urn", "Image URN"),
@@ -374,8 +442,8 @@ def _send_summary(
             unsupported,
         )
         + _table_html(
-            f"c) Regressions (newer AzNFS or new image failed; kept known_supported) ({len(regressions)})",
-            [
+            f"c) Regressions (newer {tag} or new image failed; kept known_supported) ({len(regressions)})",
+            pkg_col + [
                 ("label", "Distro"),
                 ("arch", "Arch"),
                 ("urn", "Image URN"),
@@ -386,7 +454,7 @@ def _send_summary(
         )
         + _table_html(
             f"d) Could NOT be tested &mdash; infrastructure, no verdict recorded, will retry ({len(infra_errors)})",
-            [
+            pkg_col + [
                 ("label", "Distro"),
                 ("arch", "Arch"),
                 ("urn", "Image URN"),
@@ -398,7 +466,7 @@ def _send_summary(
         + _table_html(
             f"e) Where every supported distro stands ({len(coverage)}) "
             "&mdash; including releases this run did not touch",
-            [
+            pkg_col + [
                 ("label", "Distro"),
                 ("arch", "Arch"),
                 ("status", "Status"),
@@ -415,7 +483,8 @@ def _send_summary(
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
-def _mark_infra_error(image_key: Dict[str, str], reason: str) -> None:
+def _mark_infra_error(image_key: Dict[str, str], reason: str,
+                      product: str = products.LEGACY) -> None:
     """Flag "could not test", deliberately WITHOUT touching ``validated``.
 
     A VM that never deployed proves nothing about AzNFS, so the row keeps
@@ -428,6 +497,13 @@ def _mark_infra_error(image_key: Dict[str, str], reason: str) -> None:
     log instead.
     """
     now = _now_iso()
+    if product != products.LEGACY:
+        if not db_manager.upsert_product_verdict(config.DB_PATH, _identity(image_key), product,
+                                                 verdict_source=INFRA_ERROR, last_checked=now):
+            logger.warning("no images row matched %s (%s, infra error)", image_key, product)
+        else:
+            logger.debug("marked %s (%s) for retry: %s", image_key, product, reason)
+        return
     conn = sqlite3.connect(config.DB_PATH)
     try:
         _ensure_phase3_columns(conn)
@@ -467,21 +543,24 @@ def process_job(job: LisaJob) -> Tuple[str, str]:
     A run that could not test the distro at all records no verdict: it is only
     flagged for retry, so an Azure problem never retires a distro.
     """
+    name = job.package_name
     if job.lisa_passed:
-        logger.info("[%s] LISA PASSED -> recording known_supported in DB", job.distro_label)
+        logger.info("[%s] %s LISA PASSED -> recording known_supported in DB",
+                    job.distro_label, name)
         _record_validation(job.image_key(), "known_supported", reason="",
-                           last_validated_version=job.aznfs_version,
+                           last_validated_version=job.package_version,
                            last_regressed_version="",
-                           last_validated_image_version=job.version)
+                           last_validated_image_version=job.version,
+                           product=job.product)
         return "known_supported", ""
     if job.infra_error:
         logger.warning(
             "[%s] could not be tested (%s) -> no verdict recorded, will retry",
             job.distro_label, job.failure_reason or "no reason",
         )
-        _mark_infra_error(job.image_key(), job.failure_reason)
+        _mark_infra_error(job.image_key(), job.failure_reason, product=job.product)
         return "infra_error", job.failure_reason
-    prior_state, prior_version, prior_image = _current_validation(job.image_key())
+    prior_state, prior_version, prior_image = _current_validation(job.image_key(), job.product)
     if prior_state == "known_supported":
         # Distinguish an IMAGE regression (the SAME AzNFS package that previously
         # passed now fails on a newer marketplace image) from a PACKAGE regression
@@ -489,15 +568,15 @@ def process_job(job: LisaJob) -> Tuple[str, str]:
         # for a newer package OR an image drift, so an unchanged package version
         # means the OS image was the trigger. The DB also encodes this:
         # last_regressed_version == last_validated_version => image regression.
-        if prior_version and job.aznfs_version == prior_version:
+        if prior_version and job.package_version == prior_version:
             reason = (
-                f"image regression: AzNFS {job.aznfs_version} (unchanged) regressed on "
+                f"image regression: {name} {job.package_version} (unchanged) regressed on "
                 f"new image {job.version} (last good image {prior_image or '?'}); "
                 f"kept known_supported: {job.failure_reason or 'validation failed'}"
             )
         else:
             reason = (
-                f"package regression: AzNFS {job.aznfs_version} regressed "
+                f"package regression: {name} {job.package_version} regressed "
                 f"(last good v{prior_version or '?'}); "
                 f"kept known_supported: {job.failure_reason or 'validation failed'}"
             )
@@ -507,11 +586,13 @@ def process_job(job: LisaJob) -> Tuple[str, str]:
         # Keep last_validated_version/-image at the last-good values; mark the
         # failing package as regressed so Phase 2 will not re-test it.
         _record_validation(job.image_key(), "known_supported", reason="",
-                           last_regressed_version=job.aznfs_version)
+                           last_regressed_version=job.package_version,
+                           product=job.product)
         return "regression", reason
     logger.info("[%s] LISA FAILED (%s) -> recording known_unsupported in DB",
                 job.distro_label, job.failure_reason or "no reason")
-    _record_validation(job.image_key(), "known_unsupported", reason=job.failure_reason)
+    _record_validation(job.image_key(), "known_unsupported", reason=job.failure_reason,
+                       product=job.product)
     return "known_unsupported", job.failure_reason
 
 
@@ -533,29 +614,31 @@ def run(jobs: List[LisaJob]) -> Dict[str, int]:
         logs_url = job.logs_url or run_url or "n/a"
         urn = _image_urn(job)
         state, reason = process_job(job)
+        base = {"product": job.package_name, "label": label, "arch": job.arch}
         if state == "known_supported":
-            supported.append({"label": label, "arch": job.arch})
+            supported.append(base)
         elif state == "regression":
             regressions.append(
-                {"label": label, "arch": job.arch, "urn": urn,
-                 "logs_url": logs_url, "reason": reason}
+                {**base, "urn": urn, "logs_url": logs_url, "reason": reason}
             )
         elif state == "infra_error":
             infra_errors.append(
-                {"label": label, "arch": job.arch, "urn": urn,
-                 "logs_url": logs_url, "reason": reason or "could not be tested"}
+                {**base, "urn": urn, "logs_url": logs_url,
+                 "reason": reason or "could not be tested"}
             )
         else:
             unsupported.append(
-                {
-                    "label": label,
-                    "arch": job.arch,
-                    "urn": urn,
-                    "logs_url": logs_url,
-                    "reason": reason or "validation failed",
-                }
+                {**base, "urn": urn, "logs_url": logs_url,
+                 "reason": reason or "validation failed"}
             )
-    _send_summary(len(jobs), supported, unsupported, regressions, infra_errors)
+    packages = []
+    for name in dict.fromkeys(j.product for j in jobs):
+        try:
+            packages.append(products.get(name))
+        except KeyError:
+            logger.warning("unknown package %r in jobs; no coverage table for it", name)
+    _send_summary(len(jobs), supported, unsupported, regressions, infra_errors,
+                  packages=packages)
     logger.info(
         "Phase 3: %d supported, %d unsupported, %d regressed, %d untestable (of %d)",
         len(supported), len(unsupported), len(regressions), len(infra_errors),
@@ -570,7 +653,11 @@ def run(jobs: List[LisaJob]) -> Dict[str, int]:
 
 
 def load_jobs(path: str) -> List[LisaJob]:
-    """Load LISA jobs from a JSON file (Phase 2's lisa_jobs.json)."""
+    """Load LISA jobs from a JSON file (Phase 2's lisa_jobs.json).
+
+    A job without ``product`` predates packages and is an AzNFS job; its
+    ``aznfs_*`` fields become ``package_url`` / ``package_version``.
+    """
     with open(path, "r") as fh:
         raw = json.load(fh)
     known = {f for f in LisaJob.__dataclass_fields__}  # noqa: B019

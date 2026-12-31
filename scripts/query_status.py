@@ -11,6 +11,11 @@ known_unsupported / unknown), queryable on demand:
   python scripts/query_status.py --format json
   python scripts/query_status.py --skus                # per-SKU rows, not the rollup
   python scripts/query_status.py --format markdown --out STATUS.md   # repo status page
+  python scripts/query_status.py --product azfilesauth   # one package (default: every enabled one)
+
+Each package (scripts/products.yaml) has its own verdicts, so the report has
+one section per package. With --format json and more than one package the
+output is {package: buckets}; with one package it is the buckets themselves.
 
 Needs no Azure credentials - it only reads the SQLite DB (DB_PATH env var or
 marketplace.db in the repo root).
@@ -24,6 +29,7 @@ from datetime import datetime, timezone
 
 import aznfs_support
 import db_manager
+import products
 import status_rollup
 
 STATES = ("known_supported", "known_unsupported", "pending_publish", "unknown")
@@ -49,10 +55,12 @@ def load_buckets(
     states: tuple[str, ...] = STATES,
     distro: str = "",
     include_excluded: bool = False,
+    product: str = products.LEGACY,
 ) -> dict[str, list[dict]]:
-    """Return {state: [distro rollup, ...]} for the requested states."""
-    records = db_manager.get_all_records(db_path)
-    buckets = status_rollup.buckets_by_state(records, in_scope_only=not include_excluded)
+    """Return {state: [distro rollup, ...]} for the requested states of ``product``."""
+    records = db_manager.get_all_records(db_path, product)
+    buckets = status_rollup.buckets_by_state(records, in_scope_only=not include_excluded,
+                                             product=product)
     needle = distro.casefold()
     return {
         state: [
@@ -68,17 +76,15 @@ def matching_skus(
     states: tuple[str, ...] = STATES,
     distro: str = "",
     include_excluded: bool = False,
+    product: str = products.LEGACY,
 ) -> list[dict]:
-    """Return the individual SKU rows behind the buckets."""
-    records = db_manager.get_all_records(db_path)
+    """Return the individual SKU rows behind ``product``'s buckets."""
+    records = db_manager.get_all_records(db_path, product)
     if not include_excluded:
         records = status_rollup.exclude_distros(records, status_rollup.prefixes_from_env())
         # Match the buckets: a distro the pipeline will never validate should
         # not reappear once you drill into its SKUs.
-        records = [
-            r for r in records
-            if aznfs_support.is_supported_distro(r.get("distro_label", ""))
-        ]
+        records = [r for r in records if aznfs_support.row_supported(r, product)]
     needle = distro.casefold()
     wanted = set(states)
     rows = []
@@ -107,11 +113,11 @@ def matching_skus(
     return rows
 
 
-def render_text(buckets: dict[str, list[dict]]) -> str:
+def render_text(buckets: dict[str, list[dict]], package: str = "AzNFS") -> str:
     total_distros = sum(len(rows) for rows in buckets.values())
     total_skus = sum(row.get("sku_count", 0) for rows in buckets.values() for row in rows)
     lines = [
-        f"AzNFS validation status: {total_distros} distro release(s) "
+        f"{package} validation status: {total_distros} distro release(s) "
         f"across {total_skus} SKU(s)",
         "",
     ]
@@ -165,7 +171,8 @@ def _utc_stamp(moment: datetime) -> str:
 
 
 def render_markdown(
-    buckets: dict[str, list[dict]], generated_at: datetime | None = None
+    buckets: dict[str, list[dict]], generated_at: datetime | None = None,
+    package: str = "AzNFS",
 ) -> str:
     total_distros = sum(len(rows) for rows in buckets.values())
     total_skus = sum(row.get("sku_count", 0) for rows in buckets.values() for row in rows)
@@ -174,7 +181,7 @@ def render_markdown(
     )
     stamp = _utc_stamp(generated_at or datetime.now(timezone.utc))
     out = [
-        "# AzNFS validation status",
+        f"# {package} validation status",
         "",
         f"{total_distros} distro release(s) across {total_skus} marketplace SKU(s).",
         "",
@@ -182,7 +189,7 @@ def render_markdown(
         "",
         # A timestamp is the only freshness marker this has: the report lives in
         # a run summary, so there is no commit date to read it from.
-        "_Generated from the validation database by the AzNFS pipeline at "
+        "_Generated from the validation database by the AzFiles validation pipeline at "
         f"{stamp}. "
         "Do not edit by hand._",
         "",
@@ -212,17 +219,17 @@ def render_markdown(
     return "\n".join(out).rstrip() + "\n"
 
 
-def render_sku_text(rows: list[dict]) -> str:
+def render_sku_text(rows: list[dict], package: str = "AzNFS") -> str:
     if not rows:
         return "No matching SKUs.\n"
-    lines = [f"{len(rows)} SKU(s):", ""]
+    lines = [f"{len(rows)} SKU(s) ({package}):", ""]
     for row in rows:
         line = (
             f"  - [{row['state']}] {row['distro_label']} ({row['architecture']}) "
             f"{row['publisher']}/{row['image']}/{row['sku']} {row['version']}"
         )
         if row.get("last_validated_version"):
-            line += f"; validated aznfs {row['last_validated_version']}"
+            line += f"; validated {package} {row['last_validated_version']}"
         if row.get("reason"):
             line += f" -- {row['reason']}"
         lines.append(line)
@@ -238,6 +245,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", default="", help="Write to this file instead of stdout (e.g. STATUS.md)")
     parser.add_argument("--skus", action="store_true", help="List individual SKUs instead of the distro rollup")
     parser.add_argument("--include-excluded", action="store_true", help="Include distros dropped by EXCLUDED_DISTRO_PREFIXES")
+    parser.add_argument("--product", default="",
+                        help="Comma-separated packages from scripts/products.yaml (default: every enabled package)")
     return parser.parse_args(argv)
 
 
@@ -247,18 +256,31 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Database not found: {args.db}", file=sys.stderr)
         return 2
     states = tuple(args.state) if args.state else STATES
+    try:
+        selected = products.select(args.product)
+    except (KeyError, ValueError) as exc:
+        print(f"Bad --product: {exc}", file=sys.stderr)
+        return 2
 
-    if args.skus:
-        rows = matching_skus(args.db, states, args.distro, args.include_excluded)
-        rendered = json.dumps(rows, indent=2) if args.format == "json" else render_sku_text(rows)
-    else:
-        buckets = load_buckets(args.db, states, args.distro, args.include_excluded)
-        if args.format == "json":
-            rendered = json.dumps(buckets, indent=2)
-        elif args.format == "markdown":
-            rendered = render_markdown(buckets)
+    results: dict = {}
+    parts: list[str] = []
+    for product in selected:
+        if args.skus:
+            rows = matching_skus(args.db, states, args.distro, args.include_excluded, product.name)
+            results[product.name] = rows
+            parts.append(render_sku_text(rows, product.display_name))
         else:
-            rendered = render_text(buckets)
+            buckets = load_buckets(args.db, states, args.distro, args.include_excluded, product.name)
+            results[product.name] = buckets
+            if args.format == "markdown":
+                parts.append(render_markdown(buckets, package=product.display_name))
+            else:
+                parts.append(render_text(buckets, product.display_name))
+    if args.format == "json":
+        payload = next(iter(results.values())) if len(results) == 1 else results
+        rendered = json.dumps(payload, indent=2)
+    else:
+        rendered = "\n".join(parts)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

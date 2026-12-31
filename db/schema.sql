@@ -68,6 +68,28 @@ CREATE INDEX IF NOT EXISTS idx_publisher    ON images(publisher);
 CREATE INDEX IF NOT EXISTS idx_architecture ON images(architecture);
 CREATE INDEX IF NOT EXISTS idx_family       ON images(family);
 
+-- Verdicts for every validated package EXCEPT AzNFS (scripts/products.yaml).
+-- AzNFS keeps its verdict in the images columns above, which predate this
+-- table; every other package gets one row per (image, package) here, with the
+-- same meaning per column. No row = 'unknown' with every marker empty. Rows are
+-- written by Phase 2/3 through db_manager (upsert), never by Phase 1.
+CREATE TABLE IF NOT EXISTS image_validation (
+    image_id                     INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    product                      TEXT    NOT NULL,   -- products.yaml key, e.g. 'azfilesauth'
+    validated                    TEXT    NOT NULL DEFAULT 'unknown',
+    last_validated               TEXT,
+    last_checked                 TEXT    NOT NULL DEFAULT '',
+    last_validated_version       TEXT    NOT NULL DEFAULT '',   -- e.g. '1.0-12'
+    last_validated_image_version TEXT    NOT NULL DEFAULT '',
+    last_regressed_version       TEXT    NOT NULL DEFAULT '',
+    reason                       TEXT    NOT NULL DEFAULT '',
+    verdict_source               TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (image_id, product)
+);
+
+CREATE INDEX IF NOT EXISTS idx_iv_state  ON image_validation(product, validated);
+CREATE INDEX IF NOT EXISTS idx_iv_source ON image_validation(product, verdict_source);
+
 -- Scanner metadata as simple key/value rows (e.g. the calendar month the
 -- monthly reminder email was last sent, so daily "nothing new" runs stay
 -- silent but a once-a-month snapshot still goes out).

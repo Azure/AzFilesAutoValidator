@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import products
 from src.phase2 import run
 
 
@@ -126,6 +127,14 @@ class FakeNotifierMod:
             "trusted": trusted or [],
             "errors": errors or [],
         })
+
+
+@pytest.fixture(autouse=True)
+def _only_aznfs(monkeypatch, request):
+    """These tests pin the AzNFS behaviour; multi-package tests opt out."""
+    if "multi_package" in request.keywords:
+        return
+    monkeypatch.setattr(products, "enabled", lambda: [products.get("aznfs")])
 
 
 class FakeDbMod:
@@ -631,3 +640,85 @@ def test_from_db_representative_is_numerically_newest():
     entries = run.entries_from_db(db, "db", {"rhel 9"})
 
     assert [e["sku"] for e in entries] == ["new"]
+
+
+# ---------------------------------------------------------------------------
+# More than one package: one work item per (image, package)
+# ---------------------------------------------------------------------------
+class PackageDbMod(FakeDbMod):
+    """FakeDbMod with a separate verdict store per non-AzNFS package."""
+
+    def __init__(self, by_product=None, **kw):
+        super().__init__(**kw)
+        self.by_product = by_product or {}   # product -> {state: [rows]}
+
+    def get_image_record(self, db_path, publisher, image, sku, region, architecture,
+                         product="aznfs"):
+        if product == "aznfs":
+            return super().get_image_record(db_path, publisher, image, sku, region, architecture)
+        for rows in self.by_product.get(product, {}).values():
+            for r in rows:
+                if run._identity(r) == (publisher, image, sku, region, architecture):
+                    return r
+        return {}
+
+    def get_rows_by_state(self, db_path, state, product="aznfs"):
+        if product == "aznfs":
+            return super().get_rows_by_state(db_path, state)
+        return list(self.by_product.get(product, {}).get(state, []))
+
+    def get_rows_by_verdict_source(self, db_path, source, product="aznfs"):
+        if product == "aznfs":
+            return super().get_rows_by_verdict_source(db_path, source)
+        return []
+
+
+def _by_package(out):
+    return sorted((r["distro_label"], r["_product"]) for r in out)
+
+
+@pytest.mark.multi_package
+def test_each_incoming_entry_is_checked_for_every_package_that_supports_it():
+    entries = [_entry(),                                                   # both
+               _entry(publisher="RedHat", image="RHEL", sku="96-gen2",
+                      family="yum", distro_label="RHEL 9.6"),               # azfilesauth only
+               _entry(sku="debian", distro_label="Debian 12")]             # no package: AzNFS
+
+    out = run.enrich_and_merge(entries, PackageDbMod(), "db")
+
+    assert _by_package(out) == [("Debian 12", "aznfs"), ("RHEL 9.6", "azfilesauth"),
+                                ("Ubuntu 22.04", "azfilesauth"), ("Ubuntu 22.04", "aznfs")]
+
+
+@pytest.mark.multi_package
+def test_a_package_is_judged_on_its_own_verdict_not_aznfs():
+    # AzNFS is supported here; azfilesauth has never been validated. The
+    # azfilesauth item must not inherit AzNFS's state or version baseline.
+    ident = run._identity(_entry())
+    db = PackageDbMod(records={ident: {"validated": "known_supported",
+                                       "last_validated_version": "0.3.458"}})
+
+    out = run.enrich_and_merge([_entry(validation_status="known_supported")], db, "db")
+
+    afa = next(r for r in out if r["_product"] == "azfilesauth")
+    assert afa["_db_state"] is None
+    assert afa["validation_status"] == "unknown"
+    assert afa["last_validated_version"] == ""
+
+
+@pytest.mark.multi_package
+def test_refeeds_run_per_package():
+    row = {**_entry(), "validated": "known_supported", "last_validated_version": "1.0-11"}
+    db = PackageDbMod(by_product={"azfilesauth": {"known_supported": [row]}})
+
+    out = run.enrich_and_merge([], db, "db")
+
+    assert [(r["_product"], r["_db_state"], r["last_validated_version"]) for r in out] == [
+        ("azfilesauth", "known_supported", "1.0-11")]
+
+
+@pytest.mark.multi_package
+def test_products_option_limits_the_packages():
+    out = run.enrich_and_merge([_entry()], PackageDbMod(), "db",
+                               product_list=[products.get("azfilesauth")])
+    assert _by_package(out) == [("Ubuntu 22.04", "azfilesauth")]

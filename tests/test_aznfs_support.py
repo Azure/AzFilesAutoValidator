@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 import aznfs_support as m
 
 
@@ -120,3 +122,39 @@ def test_an_awkward_sku_is_still_chosen_when_it_is_the_only_one():
         if chosen is None or m.is_preferred_image(row, chosen, _numeric):
             chosen = row
     assert chosen is only
+
+
+# ---------------------------------------------------------------------------
+# azfilesauth: minimum-version rules (RHEL minor, SLES service pack)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("label, image, sku, supported", [
+    ("RHEL 9", "RHEL", "9-lvm-gen2", True),      # rolling image of the major
+    ("RHEL 9.6", "RHEL", "96-gen2", True),
+    ("RHEL 9.10", "RHEL", "910", True),
+    ("RHEL 9.5", "RHEL", "95", False),
+    ("RHEL 10.0", "RHEL", "100", False),
+    ("RHEL 10.1", "RHEL", "101", True),
+    ("SLES 15", "sles-15-sp6", "gen2", True),
+    ("SLES 15", "sles-sap-15-sp7-byos", "gen2", True),
+    ("SLES 15", "sles-15-sp5", "gen2", False),
+    ("SLES 15", "sles-15", "gen2", False),        # SP unknown -> not claimed
+    ("Ubuntu 24.04", "x", "y", True),
+    ("Ubuntu 20.04", "x", "y", False),
+    ("Azure Linux 3", "x", "y", True),
+    ("Azure Linux 4", "x", "y", False),
+    ("Rocky 9", "x", "y", False),
+])
+def test_azfilesauth_support_rules(label, image, sku, supported):
+    assert m.is_supported_distro(label, "azfilesauth", image, sku) is supported
+
+
+def test_aznfs_rules_ignore_the_service_pack():
+    assert m.is_supported_distro("SLES 15", None, "sles-15-sp5", "gen2")
+    assert not m.is_supported_distro("RHEL 9.6", None, "RHEL", "96")
+
+
+def test_supporting_products_lists_every_package_that_claims_a_row():
+    row = {"distro_label": "RHEL 9.6", "image": "RHEL", "sku": "96-gen2"}
+    assert [p.name for p in m.supporting_products(row)] == ["azfilesauth"]
+    both = {"distro_label": "Ubuntu 22.04", "image": "x", "sku": "y"}
+    assert [p.name for p in m.supporting_products(both)] == ["aznfs", "azfilesauth"]

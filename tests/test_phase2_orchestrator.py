@@ -773,3 +773,105 @@ def test_phase2_tags_its_verdicts_as_gate_decisions():
 
     assert r.outcome == "known_unsupported"
     assert db.sources == ["gate"]
+
+
+# ---------------------------------------------------------------------------
+# A second package: azfilesauth (version-release builds, RHEL major pocket)
+# ---------------------------------------------------------------------------
+class PackageAwareProd(FakeProd):
+    """FakeProd whose listings are per package, like the real client."""
+
+    def list_packages(self, distro, version, family, product=None):
+        name = getattr(product, "name", "aznfs")
+        return list(self.packages.get((distro, version, name), []))
+
+    def published_at(self, distro, version, family, filename, product=None):
+        return self.published.get(filename)
+
+
+@dataclass
+class PackageAwareDb(FakeDb):
+    products: list = field(default_factory=list)
+
+    def set_validation_state(self, identity, state, reason=None, verdict_source=None,
+                             product="aznfs"):
+        super().set_validation_state(identity, state, reason, verdict_source)
+        self.products.append(product)
+
+
+def afa_entry(**kw):
+    base = entry(publisher="RedHat", image="RHEL", sku="96-gen2", version="9.6.2026",
+                 family="yum", distro_label="RHEL 9.6", _product="azfilesauth")
+    base.update(kw)
+    return base
+
+
+def test_azfilesauth_on_a_rhel_minor_installs_from_the_major_pocket():
+    prod = PackageAwareProd(
+        repos={"rhel": {"9", "9.0"}},
+        packages={("rhel", "9", "azfilesauth"): ["azfilesauth-1.0-11.el9.x86_64.rpm",
+                                                  "azfilesauth-1.0-12.el9.x86_64.rpm"]},
+    )
+    result = process_entry(afa_entry(), prod, PackageAwareDb())
+
+    assert result.outcome == "to_phase3"
+    job = result.lisa_job
+    assert job["product"] == "azfilesauth"
+    assert job["package_version"] == "1.0-12"
+    assert job["package_url"].endswith("/rhel/9/prod/Packages/a/azfilesauth-1.0-12.el9.x86_64.rpm")
+    assert "aznfs_package_url" not in job
+
+
+def test_a_newer_build_for_another_arch_is_flagged_as_a_publish_gap():
+    # Today's sles/15 listing: 1.0-12 exists for x86_64 only.
+    prod = PackageAwareProd(
+        repos={"sles": {"15"}},
+        packages={("sles", "15", "azfilesauth"): ["azfilesauth-1.0-11.aarch64.rpm",
+                                                   "azfilesauth-1.0-11.x86_64.rpm",
+                                                   "azfilesauth-1.0-12.x86_64.rpm"]},
+    )
+    e = afa_entry(publisher="SUSE", image="sles-15-sp6-arm64", sku="gen2",
+                  version="2026.1", distro_label="SLES 15", architecture="arm64")
+
+    result = process_entry(e, prod, PackageAwareDb())
+
+    assert result.outcome == "to_phase3"
+    assert result.lisa_job["package_version"] == "1.0-11"   # newest it CAN test
+    assert "1.0-12" in result.missing_build and "aarch64" in result.missing_build
+
+
+def test_missing_azfilesauth_build_asks_for_a_publish_without_a_csv(monkeypatch):
+    def no_csv(*_a, **_k):
+        raise AssertionError("azfilesauth has no support CSV to consult")
+
+    monkeypatch.setattr("src.phase2.orchestrator._packages_csv_mentions_distro", no_csv)
+    prod = PackageAwareProd(repos={"rhel": {"10"}}, packages={})
+    db = PackageAwareDb()
+
+    result = process_entry(afa_entry(distro_label="RHEL 10.1", sku="101"), prod, db)
+
+    assert result.outcome == "pending_publish"
+    assert db.updates[0][1] == KNOWN_UNSUPPORTED and db.products == ["azfilesauth"]
+
+
+def test_azfilesauth_jobs_stay_one_per_rhel_minor():
+    # RHEL 9.6 and 9.7 share the rhel/9 URL; both minors must still be tested.
+    prod = PackageAwareProd(
+        repos={"rhel": {"9"}},
+        packages={("rhel", "9", "azfilesauth"): ["azfilesauth-1.0-12.el9.x86_64.rpm"]},
+    )
+    entries = [afa_entry(), afa_entry(sku="97-gen2", distro_label="RHEL 9.7")]
+
+    jobs = run_phase2(entries, prod, PackageAwareDb(), FakeNotifier())
+
+    assert sorted(j["distro_label"] for j in jobs) == ["RHEL 9.6", "RHEL 9.7"]
+
+
+def test_summary_rows_name_their_package():
+    prod = PackageAwareProd(
+        repos={"rhel": {"9"}},
+        packages={("rhel", "9", "azfilesauth"): ["azfilesauth-1.0-12.el9.x86_64.rpm"]},
+    )
+    notifier = FakeNotifier()
+    run_phase2([afa_entry()], prod, PackageAwareDb(), notifier)
+    assert notifier.summaries[0]["to_phase3"][0]["product"] == "Azure Files Authenticator"

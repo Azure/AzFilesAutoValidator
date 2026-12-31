@@ -8,6 +8,13 @@ check_and_upsert() returns one of:
   "new"       -> brand-new SKU; row inserted with validated='unknown'
   "updated"   -> existing SKU got a newer version; row updated, validation state PRESERVED
   "unchanged" -> SKU known at same/older version; only last_checked refreshed
+
+Verdicts are per package (scripts/products.yaml). AzNFS, the package the
+pipeline was built for, keeps its verdict in the ``images`` row's own columns;
+every other package keeps one row per (image, package) in ``image_validation``.
+The verdict functions take ``product`` (default AzNFS) and return rows with the
+same column names either way, so callers never see where a verdict is stored.
+A package with no ``image_validation`` row for an image is ``unknown``.
 """
 
 import logging
@@ -32,6 +39,44 @@ _VALID_STATES = {KNOWN_SUPPORTED, KNOWN_UNSUPPORTED, PENDING_PUBLISH, UNKNOWN}
 # verdict_source value meaning "the last check could not reach PMC". Not a
 # verdict: it leaves `validated` alone and only marks the row for a retry.
 PROBE_ERROR = "probe_error"
+
+# The package whose verdicts live in the ``images`` columns (products.LEGACY;
+# not imported, so this module keeps no dependency on the registry).
+LEGACY_PRODUCT = "aznfs"
+
+# Verdict columns a package row overrides on its image row, and the value a
+# package with no row yet reads as.
+VERDICT_DEFAULTS = {
+    "validated": UNKNOWN,
+    "last_validated": None,
+    "last_validated_version": "",
+    "last_validated_image_version": "",
+    "last_regressed_version": "",
+    "reason": "",
+    "verdict_source": "",
+}
+
+_VALIDATION_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS image_validation (
+    image_id                     INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    product                      TEXT    NOT NULL,
+    validated                    TEXT    NOT NULL DEFAULT 'unknown',
+    last_validated               TEXT,
+    last_checked                 TEXT    NOT NULL DEFAULT '',
+    last_validated_version       TEXT    NOT NULL DEFAULT '',
+    last_validated_image_version TEXT    NOT NULL DEFAULT '',
+    last_regressed_version       TEXT    NOT NULL DEFAULT '',
+    reason                       TEXT    NOT NULL DEFAULT '',
+    verdict_source               TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (image_id, product)
+);
+CREATE INDEX IF NOT EXISTS idx_iv_state  ON image_validation(product, validated);
+CREATE INDEX IF NOT EXISTS idx_iv_source ON image_validation(product, verdict_source);
+"""
+
+
+def _is_legacy(product: str | None) -> bool:
+    return not product or product == LEGACY_PRODUCT
 
 
 def _now_iso() -> str:
@@ -229,7 +274,20 @@ def get_image_record(
     sku: str,
     region: str,
     architecture: str = "x86_64",
+    product: str = LEGACY_PRODUCT,
 ) -> dict:
+    """The image row, with ``product``'s verdict in the verdict columns."""
+    if not _is_legacy(product):
+        conn = _connect(db_path)
+        try:
+            rows = _rows_with_verdicts(
+                conn, product,
+                "i.publisher = ? AND i.image = ? AND i.sku = ? AND i.region = ? "
+                "AND i.architecture = ?",
+                (publisher, image, sku, region, architecture))
+            return rows[0] if rows else {}
+        finally:
+            conn.close()
     conn = _connect(db_path)
     try:
         cursor = conn.cursor()
@@ -250,6 +308,83 @@ def get_image_record(
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Per-package verdicts (every package except LEGACY_PRODUCT)
+# ---------------------------------------------------------------------------
+def _ensure_validation_table(conn: sqlite3.Connection) -> None:
+    conn.executescript(_VALIDATION_TABLE_DDL)
+
+
+def _image_id(conn: sqlite3.Connection, identity: tuple[str, str, str, str, str]) -> int | None:
+    row = conn.execute(
+        "SELECT id FROM images WHERE publisher = ? AND image = ? AND sku = ? "
+        "AND region = ? AND architecture = ?",
+        tuple(identity),
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def _rows_with_verdicts(conn: sqlite3.Connection, product: str,
+                        where: str = "", params: tuple = ()) -> list[dict]:
+    """Image rows with ``product``'s verdict in place of the image's own columns.
+
+    ``where`` may refer to the image as ``i`` and the package row as ``iv``.
+    """
+    _ensure_validation_table(conn)
+    picked = ", ".join(f"iv.{c} AS iv__{c}" for c in VERDICT_DEFAULTS)
+    sql = (f"SELECT i.*, iv.product AS iv__product, {picked} FROM images i "
+           "LEFT JOIN image_validation iv ON iv.image_id = i.id AND iv.product = ?"
+           + (f" WHERE {where}" if where else "")
+           + " ORDER BY i.publisher, i.distro_label, i.sku")
+    out = []
+    for r in conn.execute(sql, (product, *params)).fetchall():
+        row = dict(r)
+        row.pop("iv__product", None)
+        for col, default in VERDICT_DEFAULTS.items():
+            value = row.pop(f"iv__{col}")
+            row[col] = default if value is None else value
+        out.append(row)
+    return out
+
+
+def upsert_product_verdict(
+    db_path: str,
+    identity: tuple[str, str, str, str, str],
+    product: str,
+    **columns,
+) -> bool:
+    """Write verdict columns for one (image, package); False if no image row.
+
+    Only the given columns change; a new row starts from the defaults. Not for
+    the legacy package, whose verdict is the image row itself.
+    """
+    if _is_legacy(product):
+        raise ValueError("the legacy package's verdict lives on the images row")
+    unknown = set(columns) - set(VERDICT_DEFAULTS) - {"last_checked"}
+    if unknown:
+        raise ValueError(f"not verdict columns: {sorted(unknown)}")
+    if "validated" in columns and columns["validated"] not in _VALID_STATES:
+        raise ValueError(f"invalid validation state {columns['validated']!r}")
+    conn = _connect(db_path)
+    try:
+        _ensure_validation_table(conn)
+        image_id = _image_id(conn, identity)
+        if image_id is None:
+            return False
+        keys = list(columns)
+        updates = ", ".join(f"{k} = excluded.{k}" for k in keys) or "product = product"
+        conn.execute(
+            f"INSERT INTO image_validation (image_id, product{''.join(', ' + k for k in keys)}) "
+            f"VALUES (?, ?{', ?' * len(keys)}) "
+            f"ON CONFLICT(image_id, product) DO UPDATE SET {updates}",
+            (image_id, product, *(columns[k] for k in keys)),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
 def set_validation_state(
     db_path: str,
     identity: tuple[str, str, str, str, str],
@@ -257,6 +392,7 @@ def set_validation_state(
     last_validated_version: str | None = None,
     reason: str | None = None,
     verdict_source: str | None = None,
+    product: str = LEGACY_PRODUCT,
 ) -> bool:
     """Phase 2/3: update the validation verdict for one image row.
 
@@ -282,6 +418,8 @@ def set_validation_state(
     which is not a verdict at all -- see that function. Writing any real verdict
     here clears it.
 
+    ``product`` is the package the verdict is for (default AzNFS).
+
     Returns True if a row was updated, False if no matching row exists.
     """
     if state not in _VALID_STATES:
@@ -290,6 +428,21 @@ def set_validation_state(
         )
     publisher, image, sku, region, architecture = identity
     now = _now_iso()
+    if not _is_legacy(product):
+        cols: dict = {"validated": state, "last_checked": now}
+        if last_validated_version is not None:
+            cols["last_validated_version"] = last_validated_version
+        if reason is not None:
+            cols["reason"] = reason
+        if verdict_source is not None:
+            cols["verdict_source"] = verdict_source
+        if not upsert_product_verdict(db_path, identity, product, **cols):
+            logger.warning("set_validation_state: no row for %s / %s / %s [%s, %s]",
+                           publisher, image, sku, region, architecture)
+            return False
+        logger.info("Validation state (%s): %s / %s / %s [%s, %s] -> %s",
+                    product, publisher, image, sku, region, architecture, state)
+        return True
     conn = _connect(db_path)
     try:
         # Ensure newer columns (reason, …) exist before we write them, so a
@@ -335,10 +488,15 @@ def set_validation_state(
         conn.close()
 
 
-def get_all_records(db_path: str) -> list[dict]:
-    """Return every tracked image row as a list of dicts (for the distro rollup)."""
+def get_all_records(db_path: str, product: str = LEGACY_PRODUCT) -> list[dict]:
+    """Return every tracked image row as a list of dicts (for the distro rollup).
+
+    The verdict columns carry ``product``'s verdict (default AzNFS).
+    """
     conn = _connect(db_path)
     try:
+        if not _is_legacy(product):
+            return _rows_with_verdicts(conn, product)
         rows = conn.execute(
             "SELECT * FROM images ORDER BY publisher, distro_label, sku"
         ).fetchall()
@@ -348,7 +506,7 @@ def get_all_records(db_path: str) -> list[dict]:
 
 
 def reset_validation_to_unknown(
-    db_path: str, exclude_states: tuple[str, ...] = ()
+    db_path: str, exclude_states: tuple[str, ...] = (), product: str | None = None,
 ) -> int:
     """Reset every image row's ``validated`` back to 'unknown'.
 
@@ -363,12 +521,32 @@ def reset_validation_to_unknown(
     trace of the verdict it used to have. Rows whose current state is in
     ``exclude_states`` are left untouched.
 
-    Returns the number of rows reset.
+    ``product`` limits the reset to one package; ``None`` resets every package.
+    Another package's verdict rows are deleted, which reads as 'unknown' with
+    every marker cleared.
+
+    Returns the number of verdicts reset.
     """
     now = _now_iso()
     conn = _connect(db_path)
     try:
         _lazy_migrate(conn)
+        _ensure_validation_table(conn)
+        others = 0
+        if not _is_legacy(product) or product is None:
+            sql = "DELETE FROM image_validation"
+            params: list = []
+            if product is not None:
+                sql += " WHERE product = ?"
+                params.append(product)
+            if exclude_states:
+                sql += (" AND" if params else " WHERE") + \
+                    f" validated NOT IN ({','.join('?' for _ in exclude_states)})"
+                params.extend(exclude_states)
+            others = conn.execute(sql, params).rowcount
+            conn.commit()
+            if product is not None:
+                return others
         if exclude_states:
             placeholders = ",".join("?" for _ in exclude_states)
             cur = conn.execute(
@@ -400,12 +578,12 @@ def reset_validation_to_unknown(
                 (now,),
             )
         conn.commit()
-        return cur.rowcount
+        return cur.rowcount + others
     finally:
         conn.close()
 
 
-def get_rows_by_state(db_path: str, state: str) -> list[dict]:
+def get_rows_by_state(db_path: str, state: str, product: str = LEGACY_PRODUCT) -> list[dict]:
     """Return all image rows currently in a given ``validated`` state.
 
     Phase 2 uses this to rebuild its work queue: rows parked in
@@ -413,9 +591,14 @@ def get_rows_by_state(db_path: str, state: str) -> list[dict]:
     prod) on the next run, even if Phase 1 did not re-emit them in
     needs_validation.json. This is what lets a distro that was waiting on a
     manual publish flow back into lisa_jobs.json once the package appears.
+
+    The state is ``product``'s (default AzNFS).
     """
     conn = _connect(db_path)
     try:
+        if not _is_legacy(product):
+            return _rows_with_verdicts(
+                conn, product, "COALESCE(iv.validated, 'unknown') = ?", (state,))
         rows = conn.execute(
             "SELECT * FROM images WHERE validated = ? ORDER BY publisher, distro_label, sku",
             (state,),
@@ -425,7 +608,8 @@ def get_rows_by_state(db_path: str, state: str) -> list[dict]:
         conn.close()
 
 
-def get_rows_by_verdict_source(db_path: str, source: str) -> list[dict]:
+def get_rows_by_verdict_source(db_path: str, source: str,
+                               product: str = LEGACY_PRODUCT) -> list[dict]:
     """Return all image rows whose ``verdict_source`` is ``source``.
 
     Phase 2 uses this with 'probe_error' to find the rows whose last check could
@@ -433,6 +617,9 @@ def get_rows_by_verdict_source(db_path: str, source: str) -> list[dict]:
     """
     conn = _connect(db_path)
     try:
+        if not _is_legacy(product):
+            return _rows_with_verdicts(
+                conn, product, "COALESCE(iv.verdict_source, '') = ?", (source,))
         _lazy_migrate(conn)
         rows = conn.execute(
             "SELECT * FROM images WHERE verdict_source = ? "
@@ -444,13 +631,17 @@ def get_rows_by_verdict_source(db_path: str, source: str) -> list[dict]:
         conn.close()
 
 
-def mark_probe_failed(db_path: str, identity: tuple[str, str, str, str, str]) -> bool:
+def mark_probe_failed(db_path: str, identity: tuple[str, str, str, str, str],
+                      product: str = LEGACY_PRODUCT) -> bool:
     """Flag a row as "PMC was unreachable", WITHOUT touching its verdict.
 
     An unreachable PMC proves nothing, so ``validated`` is deliberately left as
     it was; only ``verdict_source`` is set, which is what makes the row eligible
     for a retry next run. Any later real verdict overwrites the marker.
     """
+    if not _is_legacy(product):
+        return upsert_product_verdict(db_path, identity, product,
+                                      verdict_source=PROBE_ERROR, last_checked=_now_iso())
     publisher, image, sku, region, architecture = identity
     conn = _connect(db_path)
     try:

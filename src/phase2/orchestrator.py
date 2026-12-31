@@ -1,4 +1,8 @@
-"""Phase 2 orchestration: validate AzNFS coverage against PMC **prod**.
+"""Phase 2 orchestration: validate package coverage against PMC **prod**.
+
+Each entry is checked for one package (``entry["_product"]``, default AzNFS;
+see scripts/products.yaml). The gates below are written for AzNFS's names, but
+every series, filename and support rule comes from that package's config.
 
 Prod-only design (no PMC API, no tux-dev, no ADO build). For each image handed
 over by Phase 1 the orchestrator walks three checks built straight on the public
@@ -31,6 +35,7 @@ from typing import Protocol
 
 from . import pmc_packages
 import aznfs_support
+import products
 import requests
 
 logger = logging.getLogger(__name__)
@@ -44,28 +49,36 @@ PENDING_PUBLISH = "pending_publish"
 
 
 class ProdLike(Protocol):
-    """The PMC-prod read surface the gates need (see pmc_packages.ProdPackageIndex)."""
+    """The PMC-prod read surface the gates need (see pmc_packages.ProdPackageIndex).
+
+    ``product`` is a ``products.Product``; ``published_at`` and ``package_url``
+    are optional extras (publication order, and the sub-repo a file lives in).
+    """
     def resolve_repo(self, distro: str, candidates: list[str], family: str = "") -> str | None: ...
-    def list_packages(self, distro: str, version: str, family: str) -> list[str]: ...
+    def list_packages(self, distro: str, version: str, family: str, product=None) -> list[str]: ...
 
 
 class DbLike(Protocol):
+    """Verdict writes; ``product`` is the package name the verdict is for."""
     def set_validation_state(
         self,
         identity: tuple[str, str, str, str, str],
         state: str,
         reason: str | None = None,
         verdict_source: str | None = None,
+        product: str = products.LEGACY,
     ) -> None: ...
 
-    def mark_probe_failed(self, identity: tuple[str, str, str, str, str]) -> None: ...
+    def mark_probe_failed(self, identity: tuple[str, str, str, str, str],
+                          product: str = products.LEGACY) -> None: ...
 
 
 class NotifierLike(Protocol):
     """Phase 2 emits a single end-of-run summary; there are no per-distro mails.
 
     Each bucket is a list of small dicts so the summary e-mail renders one table
-    per outcome, one column per field:
+    per outcome, one column per field (every dict also carries ``product``, the
+    package's display name):
       * to_phase3       -> {"label", "arch", "url"}
       * trusted         -> {"label", "arch"}
       * pending_publish -> {"label", "arch", "reason"}
@@ -88,6 +101,9 @@ class Phase2Result:
     outcome: str  # known_unsupported | pending_publish | trusted | to_phase3
     reason: str = ""
     lisa_job: dict | None = None
+    # A newer build exists for another architecture: publish it for this one.
+    # Reported alongside the outcome; it does not change it.
+    missing_build: str = ""
 
 
 @dataclass
@@ -122,8 +138,19 @@ def _is_aznfs_supported_distro(label: str) -> bool:
     return aznfs_support.is_supported_distro(label)
 
 
-def _packages_csv_mentions_distro(label: str) -> bool:
-    """Best-effort check whether AZNFS-mount/packages.csv has this distro family."""
+def _product_of(entry: dict) -> "products.Product":
+    return products.get(entry.get("_product"))
+
+
+def _supported_for(entry: dict, product: "products.Product") -> bool:
+    if product.is_legacy:
+        return _is_aznfs_supported_distro(entry.get("distro_label", ""))
+    return aznfs_support.row_supported(entry, product)
+
+
+def _packages_csv_mentions_distro(label: str, url: str = _AZNFS_PACKAGES_CSV_URL) -> bool:
+    """Best-effort check whether a package's support CSV (default AZNFS-mount's
+    packages.csv) has this distro family."""
     tokens = []
     s = (label or "").strip().lower()
     major, minor = _major_minor(s)
@@ -147,7 +174,7 @@ def _packages_csv_mentions_distro(label: str) -> bool:
         return False
 
     try:
-        resp = requests.get(_AZNFS_PACKAGES_CSV_URL, timeout=20)
+        resp = requests.get(url, timeout=20)
         resp.raise_for_status()
     except requests.RequestException:
         return False
@@ -172,7 +199,7 @@ _UNKNOWN_PUBLISH_TIME = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _publish_key(prod: ProdLike, segment: str, version: str, family: str,
-                 name: str) -> tuple:
+                 name: str, product=None) -> tuple:
     """Sort key for "which package is latest": publication time, then version.
 
     PMC version numbers are NOT publication-sequential -- 0.3.49 shipped after
@@ -180,36 +207,56 @@ def _publish_key(prod: ProdLike, segment: str, version: str, family: str,
     breaks ties. Clients without timestamps (test fakes, an index that omits the
     date column) fall back to version order, which is the previous behaviour.
     """
+    product = product or products.get()
     published_at = getattr(prod, "published_at", None)
-    when = published_at(segment, version, family, name) if callable(published_at) else None
+    when = None
+    if callable(published_at):
+        when = (published_at(segment, version, family, name) if product.is_legacy
+                else published_at(segment, version, family, name, product=product))
     return (when or _UNKNOWN_PUBLISH_TIME,
-            pmc_packages.version_tuple(pmc_packages.version_from_filename(name)))
+            pmc_packages.version_tuple(pmc_packages.version_from_filename(name, product)))
+
+
+def _list_packages(prod: ProdLike, segment: str, version: str, family: str,
+                   product: "products.Product") -> list[str]:
+    # AzNFS keeps the original three-argument call, so a client written before
+    # packages existed still works for it.
+    if product.is_legacy:
+        return prod.list_packages(segment, version, family)
+    return prod.list_packages(segment, version, family, product=product)
+
+
+def _in_series_files(files: list[str], family: str, product: "products.Product",
+                     want_arch: str | None = None) -> list[str]:
+    return [f for f in files
+            if (want_arch is None or pmc_packages.file_arch(f, family, product) == want_arch)
+            and pmc_packages.in_series(pmc_packages.version_from_filename(f, product),
+                                       product.version_series)]
 
 
 def _newest_package(prod: ProdLike, segment: str, version: str, family: str,
-                    want_arch: str) -> tuple:
-    """Sort key of the latest-published in-series aznfs package in one pocket.
+                    want_arch: str, product=None) -> tuple:
+    """Sort key of the latest-published in-series package in one pocket.
 
     Best-effort: a listing failure here scores the pocket as empty rather than
     failing the image, so a broken /rhel/8.0/ cannot take down an image whose
     /rhel/8/ is healthy. Gate 2 lists the pocket that wins and does surface a
     failure there, so a verdict is never recorded off a listing that errored.
     """
+    product = product or products.get()
     try:
-        files = prod.list_packages(segment, version, family)
+        files = _list_packages(prod, segment, version, family, product)
     except Exception as exc:  # noqa: BLE001 - any listing failure means "unknown"
         logger.warning("Could not list /%s/%s/ while choosing a pocket: %s",
                        segment, version, exc)
         return ()
 
-    keys = [_publish_key(prod, segment, version, family, name)
-            for name in files
-            if pmc_packages.file_arch(name, family) == want_arch
-            and pmc_packages.in_series(pmc_packages.version_from_filename(name))]
+    keys = [_publish_key(prod, segment, version, family, name, product)
+            for name in _in_series_files(files, family, product, want_arch)]
     return max(keys, default=())
 
 
-def gate1_repo_exists(entry: dict, prod: ProdLike) -> GateResult:
+def gate1_repo_exists(entry: dict, prod: ProdLike, product=None) -> GateResult:
     """A PMC prod pocket exists for this image's distro release.
 
     Resolves the ``<distro>`` segment + ``<version>`` candidates from the image's
@@ -217,16 +264,20 @@ def gate1_repo_exists(entry: dict, prod: ProdLike) -> GateResult:
 
     PMC serves an x.0 release at two paths (rhel/8 and rhel/8.0), and they are
     not guaranteed to be in step, so when both exist the one carrying the newer
-    aznfs package wins -- that pocket is what Gate 2 counts and what Phase 3
-    installs from. Ties keep candidate order.
+    package wins -- that pocket is what Gate 2 counts and what Phase 3 installs
+    from. Ties keep candidate order. A package published once per RHEL major
+    (``rhel_pocket: major``) resolves every minor to that major's pair.
     """
+    product = product or _product_of(entry)
     label = entry.get("distro_label", "")
     family = entry.get("family") or ""
     segment = pmc_packages.distro_segment(label, entry.get("publisher", ""))
     if not segment:
         return GateResult(False, "unmapped distro", details=label or entry.get("publisher", ""))
 
-    candidates = pmc_packages.version_candidates(label, entry.get("version", ""))
+    candidates = pmc_packages.version_candidates(
+        label, entry.get("version", ""),
+        major_only=pmc_packages.uses_major_pocket(segment, product))
     if not candidates:
         return GateResult(False, "unparseable version", details=f"{label!r}")
 
@@ -241,7 +292,7 @@ def gate1_repo_exists(entry: dict, prod: ProdLike) -> GateResult:
         arch = entry.get("architecture") or entry.get("arch") or ""
         want_arch = pmc_packages.normalize_arch(arch, family)
         resolved = max(existing,
-                       key=lambda v: _newest_package(prod, segment, v, family, want_arch))
+                       key=lambda v: _newest_package(prod, segment, v, family, want_arch, product))
         logger.info("[%s] %s pockets %s both exist -> using /%s/%s/ (newest package)",
                     label or "?", segment, existing, segment, resolved)
     return GateResult(True, segment=segment, resolved_version=resolved)
@@ -251,7 +302,8 @@ def gate1_repo_exists(entry: dict, prod: ProdLike) -> GateResult:
 # LISA job (Phase 3 hand-off)
 # ---------------------------------------------------------------------------
 def _make_lisa_job(entry: dict, distro: str, version: str, family: str,
-                   package_filename: str, aznfs_version: str) -> dict:
+                   package_filename: str, package_version: str,
+                   product=None, download_url: str | None = None) -> dict:
     """Assemble the Phase 3 LISA job for a prod-published package needing validation.
 
     The field names match Phase 3's ``LisaJob`` dataclass EXACTLY so Phase 3's
@@ -260,9 +312,16 @@ def _make_lisa_job(entry: dict, distro: str, version: str, family: str,
     marketplace image + DB row, and ``aznfs_package_url / aznfs_version`` are the
     published package Phase 3 installs and asserts. ``distro_label`` is carried
     through for human-readable reporting.
+
+    ``product`` / ``package_url`` / ``package_version`` name the package for
+    any product; the ``aznfs_*`` pair is kept on AzNFS jobs so a Phase 3 that
+    predates packages still reads them.
     """
-    download_url = pmc_packages.aznfs_dir_url(distro, version, family) + package_filename
-    return {
+    product = product or products.get()
+    if not download_url:
+        download_url = pmc_packages.package_dir_url(
+            distro, version, family, product=product) + package_filename
+    job = {
         "publisher": entry.get("publisher"),
         "image": entry.get("image") or entry.get("offer"),
         "sku": entry.get("sku"),
@@ -270,9 +329,14 @@ def _make_lisa_job(entry: dict, distro: str, version: str, family: str,
         "region": entry.get("region"),
         "arch": entry.get("architecture") or entry.get("arch"),
         "distro_label": entry.get("distro_label"),
-        "aznfs_package_url": download_url,
-        "aznfs_version": aznfs_version,
+        "product": product.name,
+        "package_url": download_url,
+        "package_version": package_version,
     }
+    if product.is_legacy:
+        job["aznfs_package_url"] = download_url
+        job["aznfs_version"] = package_version
+    return job
 
 
 def write_lisa_jobs(jobs: list[dict], path: str) -> None:
@@ -323,18 +387,50 @@ def _image_needs_revalidation(entry: dict) -> bool:
 # ---------------------------------------------------------------------------
 # Per-image flow
 # ---------------------------------------------------------------------------
-def process_entry(entry: dict, prod: ProdLike, db: DbLike) -> Phase2Result:
+def _set_state(db: DbLike, ident, state: str, product: "products.Product",
+               reason: str | None = None, verdict_source: str | None = None) -> None:
+    # AzNFS keeps the original call shape (see _list_packages).
+    if product.is_legacy:
+        db.set_validation_state(ident, state, reason=reason, verdict_source=verdict_source)
+    else:
+        db.set_validation_state(ident, state, reason=reason, verdict_source=verdict_source,
+                                product=product.name)
+
+
+def _missing_build(files: list[str], arch_files: list[str], family: str, want_arch: str,
+                   product: "products.Product") -> str:
+    """Name a newer build that exists for another architecture but not this one."""
+    if not product.flag_missing_arch or not arch_files:
+        return ""
+    newest_any = max((pmc_packages.version_from_filename(f, product)
+                      for f in _in_series_files(files, family, product)),
+                     key=pmc_packages.version_tuple, default="")
+    newest_here = max((pmc_packages.version_from_filename(f, product) for f in arch_files),
+                      key=pmc_packages.version_tuple, default="")
+    if pmc_packages.version_tuple(newest_any) > pmc_packages.version_tuple(newest_here):
+        return (f"{product.pmc_package} {newest_any} is published for another "
+                f"architecture but not for {want_arch} (newest here: {newest_here}); "
+                f"publish it for {want_arch}")
+    return ""
+
+
+def process_entry(entry: dict, prod: ProdLike, db: DbLike, product=None) -> Phase2Result:
     """Run the three prod checks for one image and apply the DB side-effect.
 
-    Returns the per-image outcome + reason; the caller (:func:`run_phase2`)
-    rolls every result into the single end-of-run summary e-mail. No per-distro
-    notification is sent here.
+    ``product`` is the package being checked (default: ``entry["_product"]``,
+    else AzNFS). Returns the per-image outcome + reason; the caller
+    (:func:`run_phase2`) rolls every result into the single end-of-run summary
+    e-mail. No per-distro notification is sent here.
     """
+    product = product or _product_of(entry)
+    name = product.display_name
+    series = product.version_series
     ident = _identity(entry)
     family = entry.get("family") or ""
     arch = (entry.get("architecture") or entry.get("arch") or "").lower()
     label = entry.get("distro_label", "")
-    logger.info("[%s] Phase 2 start (family=%s, arch=%s)", label or "?", family or "?", arch or "?")
+    logger.info("[%s] Phase 2 start for %s (family=%s, arch=%s)",
+                label or "?", name, family or "?", arch or "?")
 
     # A re-check of an already-validated distro must never DOWNGRADE it: a
     # transient prod hiccup (repo momentarily unlistable, package index blip)
@@ -349,7 +445,7 @@ def process_entry(entry: dict, prod: ProdLike, db: DbLike) -> Phase2Result:
     )
 
     # Gate 1: prod repo exists?
-    g1 = gate1_repo_exists(entry, prod)
+    g1 = gate1_repo_exists(entry, prod, product)
     if not g1.passed:
         if protect_supported:
             logger.info("[%s] re-check: prod repo not resolvable now -> keeping known_supported (no downgrade)",
@@ -358,66 +454,77 @@ def process_entry(entry: dict, prod: ProdLike, db: DbLike) -> Phase2Result:
         reason = "prod repo is missing"
         logger.info("[%s] Gate 1 FAIL (%s: %s) -> known_unsupported",
                     label or "?", g1.reason, g1.details)
-        db.set_validation_state(ident, KNOWN_UNSUPPORTED, reason=reason, verdict_source=GATE_VERDICT)
+        _set_state(db, ident, KNOWN_UNSUPPORTED, product, reason=reason, verdict_source=GATE_VERDICT)
         return Phase2Result("known_unsupported", reason=reason)
 
     distro, version = g1.segment, g1.resolved_version
     logger.info("[%s] Gate 1 PASS -> prod repo /%s/%s/prod/", label or "?", distro, version)
 
-    # Gate 2: is an aznfs package for this arch published in the tracked 0.3.x series?
+    # Gate 2: is a package for this arch published in the tracked series?
     want_arch = pmc_packages.normalize_arch(arch, family)
-    files = prod.list_packages(distro, version, family)
-    arch_files = [
-        f for f in files
-        if pmc_packages.file_arch(f, family) == want_arch
-        and pmc_packages.in_series(pmc_packages.version_from_filename(f))
-    ]
-    logger.info("[%s] Gate 2: %d package file(s) listed, %d match arch=%s in %s.x series",
-                label or "?", len(files), len(arch_files), want_arch, pmc_packages.AZNFS_SERIES)
+    files = _list_packages(prod, distro, version, family, product)
+    arch_files = _in_series_files(files, family, product, want_arch)
+    logger.info("[%s] Gate 2: %d %s file(s) listed, %d match arch=%s in %s.x series",
+                label or "?", len(files), product.pmc_package, len(arch_files), want_arch, series)
     if not arch_files:
         label = entry.get("distro_label", "")
         if protect_supported:
             logger.info("[%s] re-check: no newer %s.x package on prod (arch=%s) -> keeping known_supported",
-                        label or "?", pmc_packages.AZNFS_SERIES, want_arch)
+                        label or "?", series, want_arch)
             return Phase2Result("trusted", reason="re-check: no newer package on prod; kept known_supported")
-        # (a) the distro is outside the AzNFS support matrix -> terminal.
-        if not _is_aznfs_supported_distro(label):
-            reason = "repo is found but packages are not found because distro is not supported by AzNFS"
+        # (a) the distro is outside the package's support matrix -> terminal.
+        if not _supported_for(entry, product):
+            reason = f"repo is found but packages are not found because distro is not supported by {name}"
             logger.info("[%s] Gate 2 FAIL: no %s.x package (arch=%s) + distro NOT in support set -> known_unsupported",
-                        label or "?", pmc_packages.AZNFS_SERIES, want_arch)
-            db.set_validation_state(ident, KNOWN_UNSUPPORTED, reason=reason, verdict_source=GATE_VERDICT)
+                        label or "?", series, want_arch)
+            _set_state(db, ident, KNOWN_UNSUPPORTED, product, reason=reason, verdict_source=GATE_VERDICT)
             return Phase2Result("known_unsupported", reason=reason)
-        # (b) supported distro already listed in AZNFS-mount/packages.csv -> the
-        # csv does not need a change; a human just needs to publish the package.
-        # validation_state stays known_unsupported (only 3 states are used:
-        # known_supported / known_unsupported / unknown); the email still flags
-        # it as pending_publish so a human knows to publish + re-invoke.
-        if _packages_csv_mentions_distro(label):
+        # A package with no support CSV: the distro is in its matrix, so the
+        # build is simply not published yet.
+        if not product.support_matrix_url:
+            reason = (
+                f"no {product.pmc_package} {series}.x package for {want_arch} on prod "
+                f"/{distro}/{version}/; publish it and re-invoke Phase 2"
+            )
+            logger.info("[%s] Gate 2 FAIL: no package but distro IS in the %s matrix -> pending_publish (e-mail flag; DB known_unsupported)",
+                        label or "?", name)
+            _set_state(db, ident, KNOWN_UNSUPPORTED, product, reason=reason, verdict_source=GATE_VERDICT)
+            return Phase2Result("pending_publish", reason=reason)
+        # (b) supported distro already listed in the package's CSV (AzNFS:
+        # AZNFS-mount/packages.csv) -> the csv does not need a change; a human
+        # just needs to publish the package. validation_state stays
+        # known_unsupported (only 3 states are used: known_supported /
+        # known_unsupported / unknown); the email still flags it as
+        # pending_publish so a human knows to publish + re-invoke.
+        if _csv_mentions(label, product):
             reason = (
                 "no AzNFS packages found on prod and packages.csv does not "
                 "require modification; publish packages manually and re-invoke Phase 2"
             )
             logger.info("[%s] Gate 2 FAIL: no package but distro IS in packages.csv -> pending_publish (e-mail flag; DB known_unsupported)",
                         label or "?")
-            db.set_validation_state(ident, KNOWN_UNSUPPORTED, reason=reason, verdict_source=GATE_VERDICT)
+            _set_state(db, ident, KNOWN_UNSUPPORTED, product, reason=reason, verdict_source=GATE_VERDICT)
             return Phase2Result("pending_publish", reason=reason)
         # (c) supported distro MISSING from packages.csv -> needs a csv/code
         # change first; mark known_unsupported until that branch is built.
         reason = "team must update packages.csv + push branch + re-invoke Phase 2 with the new branch"
         logger.info("[%s] Gate 2 FAIL: no package + distro MISSING from packages.csv -> known_unsupported",
                     label or "?")
-        db.set_validation_state(ident, KNOWN_UNSUPPORTED, reason=reason, verdict_source=GATE_VERDICT)
+        _set_state(db, ident, KNOWN_UNSUPPORTED, product, reason=reason, verdict_source=GATE_VERDICT)
         return Phase2Result("known_unsupported", reason=reason)
 
     logger.info("[%s] Gate 2 PASS -> %d %s.x package(s) published for arch=%s",
-                label or "?", len(arch_files), pmc_packages.AZNFS_SERIES, want_arch)
+                label or "?", len(arch_files), series, want_arch)
+    missing = _missing_build(files, arch_files, family, want_arch, product)
+    if missing:
+        logger.info("[%s] Gate 2: %s", label or "?", missing)
 
     # Gate 3: validation needed? Latest-PUBLISHED 0.3.x package vs what Phase 3
     # last validated. Publication order, not version order: 0.3.49 shipped after
     # 0.3.459, so a numeric max would keep validating a superseded build.
     best = max(arch_files,
-               key=lambda f: _publish_key(prod, distro, version, family, f))
-    p = pmc_packages.version_from_filename(best)
+               key=lambda f: _publish_key(prod, distro, version, family, f, product))
+    p = pmc_packages.version_from_filename(best, product)
     v_last = (entry.get("last_validated_version") or "").strip()
     v_regressed = (entry.get("last_regressed_version") or "").strip()
 
@@ -446,10 +553,16 @@ def process_entry(entry: dict, prod: ProdLike, db: DbLike) -> Phase2Result:
         else:
             why = f"prod v{p} == last-validated v{v_last}, image unchanged"
         logger.info("[%s] Gate 3: %s -> known_supported (trusted, no LISA run)", label or "?", why)
-        db.set_validation_state(ident, KNOWN_SUPPORTED, reason="", verdict_source=GATE_VERDICT)
-        return Phase2Result("trusted", reason=f"no re-validation needed (v{p})")
+        _set_state(db, ident, KNOWN_SUPPORTED, product, reason="", verdict_source=GATE_VERDICT)
+        return Phase2Result("trusted", reason=f"no re-validation needed (v{p})",
+                            missing_build=missing)
 
-    lisa_job = _make_lisa_job(entry, distro, version, family, best, p)
+    package_url = getattr(prod, "package_url", None)
+    download_url = None
+    if callable(package_url):
+        download_url = (package_url(distro, version, family, best) if product.is_legacy
+                        else package_url(distro, version, family, best, product=product))
+    lisa_job = _make_lisa_job(entry, distro, version, family, best, p, product, download_url)
     # Emit the LISA job WITHOUT changing validation_state: it stays whatever it
     # was (unknown for a fresh distro). Phase 3 sets known_supported/-unsupported
     # on its verdict. Only 3 states ever persist.
@@ -461,41 +574,71 @@ def process_entry(entry: dict, prod: ProdLike, db: DbLike) -> Phase2Result:
         detail = f"image drift (pkg v{p} unchanged, new image {entry.get('version')})"
     logger.info("[%s] Gate 3: %s -> emit LISA job (hand off to Phase 3)", label or "?", detail)
     reason = f"validate v{p} ({detail})"
-    return Phase2Result("to_phase3", reason=reason, lisa_job=lisa_job)
+    return Phase2Result("to_phase3", reason=reason, lisa_job=lisa_job, missing_build=missing)
+
+
+def _csv_mentions(label: str, product: "products.Product") -> bool:
+    # AzNFS keeps the original one-argument call (tests replace this function).
+    if product.is_legacy:
+        return _packages_csv_mentions_distro(label)
+    return _packages_csv_mentions_distro(label, product.support_matrix_url)
+
+
+def _job_key(job: dict) -> tuple:
+    """What makes two LISA jobs the same test.
+
+    Normally the package URL. A package installed on every RHEL minor from the
+    major's pocket (``rhel_pocket: major``) shares one URL across 9.6, 9.7, ...,
+    so the distro label is part of the key -- otherwise only one minor would ever
+    be tested.
+    """
+    name = job.get("product") or products.LEGACY
+    url = job.get("package_url") or job.get("aznfs_package_url", "")
+    try:
+        per_label = products.get(name).rhel_pocket == "major"
+    except KeyError:
+        per_label = False
+    return (name, url, job.get("distro_label") or "") if per_label else (name, url)
 
 
 def _dedup_jobs_by_url(jobs: list[dict]) -> list[dict]:
-    """One LISA job per distinct ``aznfs_package_url``, keeping the newest image.
+    """One LISA job per distinct package URL (see ``_job_key``), keeping the newest image.
 
     Many marketplace SKUs of the same OS release (e.g. RHEL 9.0 .. 9.8, or
     Rocky 8.x) all resolve to the SAME prod package URL (rhel/9, rocky/8,
     ...). Phase 3 only needs to validate that package once per architecture, so
     collapse them to the entry with the latest marketplace ``version`` -- a
     deterministic pick that also validates the freshest image. The result is a
-    list whose ``aznfs_package_url`` values are all distinct.
+    list whose keys are all distinct.
     """
-    best: dict[str, dict] = {}
+    best: dict[tuple, dict] = {}
     for j in jobs:
-        url = j.get("aznfs_package_url", "")
-        cur = best.get(url)
+        key = _job_key(j)
+        cur = best.get(key)
         if cur is None or pmc_packages.version_tuple(j.get("version", "")) > pmc_packages.version_tuple(cur.get("version", "")):
-            best[url] = j
-    return sorted(best.values(), key=lambda j: (j.get("distro_label") or "", j.get("arch") or ""))
+            best[key] = j
+    return sorted(best.values(), key=lambda j: (j.get("product") or products.LEGACY,
+                                               j.get("distro_label") or "", j.get("arch") or ""))
 
 
 def _dedup_label_arch(rows: list[dict]) -> list[dict]:
-    """Collapse rows to one per (distro_label, arch), keeping the first reason.
+    """Collapse rows to one per (package, distro_label, arch), keeping the first reason.
 
     A distro that shows up under many SKUs of the same release+architecture
     should appear ONCE in the summary; different architectures stay separate
     rows (that is why the tables carry an ``arch`` column).
     """
-    seen: dict[tuple[str, str], dict] = {}
+    seen: dict[tuple[str, str, str], dict] = {}
     for r in rows:
-        key = (r.get("label") or "", r.get("arch") or "")
+        key = (r.get("product") or "", r.get("label") or "", r.get("arch") or "")
         if key not in seen:
             seen[key] = r
-    return sorted(seen.values(), key=lambda r: (r.get("label") or "", r.get("arch") or ""))
+    return sorted(seen.values(), key=lambda r: (r.get("product") or "", r.get("label") or "",
+                                                r.get("arch") or ""))
+
+
+def _error_label(label: str, product: "products.Product") -> str:
+    return label if product.is_legacy else f"{label} ({product.display_name})"
 
 
 def run_phase2(
@@ -522,34 +665,50 @@ def run_phase2(
         label = e.get("distro_label", "?")
         arch = e.get("architecture") or e.get("arch") or ""
         try:
-            result = process_entry(e, prod, db)
+            product = _product_of(e)
+        except KeyError as exc:
+            errors.append((label, f"unknown package {e.get('_product')!r}: {exc}"))
+            continue
+        shown = product.display_name
+        try:
+            result = process_entry(e, prod, db, product)
         except pmc_packages.ProbeError as exc:
             # PMC unreachable proves nothing: leave the stored verdict alone and
             # only flag the row, so exactly these are retried on the next run.
-            logger.warning("PMC unreachable while checking %s: %s", label, exc)
+            logger.warning("PMC unreachable while checking %s for %s: %s", label, shown, exc)
             try:
-                db.mark_probe_failed(_identity(e))
+                if product.is_legacy:
+                    db.mark_probe_failed(_identity(e))
+                else:
+                    db.mark_probe_failed(_identity(e), product=product.name)
             except Exception:  # pragma: no cover - marking is best-effort
                 logger.exception("Could not flag %s for retry", label)
-            errors.append((label, f"PMC unreachable, verdict left unchanged: {exc}"))
+            errors.append((_error_label(label, product),
+                           f"PMC unreachable, verdict left unchanged: {exc}"))
             continue
         except Exception as exc:  # one image's failure never aborts the run
-            logger.exception("Unexpected error processing %s", label)
-            errors.append((label, f"orchestrator error (will retry next run): {exc}"))
+            logger.exception("Unexpected error processing %s for %s", label, shown)
+            errors.append((_error_label(label, product),
+                           f"orchestrator error (will retry next run): {exc}"))
             continue
 
+        row = {"label": label, "arch": arch, "product": shown}
         if result.outcome == "known_unsupported":
-            unsupported.append({"label": label, "arch": arch, "reason": result.reason})
+            unsupported.append({**row, "reason": result.reason})
         elif result.outcome == "pending_publish":
-            pending_publish.append({"label": label, "arch": arch, "reason": result.reason})
+            pending_publish.append({**row, "reason": result.reason})
         elif result.outcome == "trusted":
-            trusted.append({"label": label, "arch": arch})
+            trusted.append(row)
         elif result.lisa_job:  # to_phase3
             raw_jobs.append(result.lisa_job)
+        if result.missing_build:
+            pending_publish.append({**row, "reason": result.missing_build})
 
     lisa_jobs = _dedup_jobs_by_url(raw_jobs)
     to_phase3 = [
-        {"label": j.get("distro_label"), "arch": j.get("arch"), "url": j.get("aznfs_package_url")}
+        {"label": j.get("distro_label"), "arch": j.get("arch"),
+         "url": j.get("package_url") or j.get("aznfs_package_url"),
+         "product": products.get(j.get("product")).display_name}
         for j in lisa_jobs
     ]
     trusted = _dedup_label_arch(trusted)

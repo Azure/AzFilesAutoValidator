@@ -25,8 +25,13 @@ INPUT  - a Phase 2 JSON file (lisa_jobs.json): a list of distro jobs, each with
              "aznfs_version": "0.3.458"
            }
 
+Each job names its package (``product``, scripts/products.yaml); the package
+picks the runbook and the runbook variable names. Jobs for a package that is
+not enabled for Phase 3 (``phase3_enabled``, or the ``PHASE3_PRODUCTS`` override)
+are dropped and logged -- the package is still reported by Phase 2.
+
 FLOW
-  1. For each distro, run the base runbook with ``-v`` overrides (3 cases in
+  1. For each distro, run the package's runbook with ``-v`` overrides (3 cases in
      parallel via ``concurrency:3``; each case in its own auto-deleted RG).
   2. Read that run's ``lisa.junit.xml`` (the junit notifier) -> the distro is
      "passed" when it has at least one case and zero failed cases; on a failure
@@ -53,12 +58,19 @@ from typing import List, Tuple
 
 # Reuse the orchestrator's job model + DB/notify logic.
 from .orchestrator import record_result
-from .orchestrator.record_result import LisaJob
+from .orchestrator.record_result import LisaJob, products
 
 logger = logging.getLogger("phase3.driver")
 
 _HERE = Path(__file__).resolve().parent
+_REPO_ROOT = _HERE.parent
 _BASE_RUNBOOK = _HERE / "runbooks" / "aznfs_validation.yml"
+
+
+def runbook_for(job: LisaJob) -> Path:
+    """The LISA runbook for the job's package (``runbook`` in products.yaml)."""
+    runbook = products.get(job.product).runbook
+    return (_REPO_ROOT / runbook) if runbook else _BASE_RUNBOOK
 # LISA logs the line `run log path: <PATH>, working path: <PATH>` (note the
 # trailing comma + space after <PATH> -- see lisa/main.py). Capturing `\S+`
 # greedily swallowed that comma, yielding `<PATH>,/lisa.junit.xml` (a path that
@@ -72,11 +84,12 @@ _TIER_RE = re.compile(r"\[Tier \d[^\]]*\]")
 def _overrides(job: LisaJob, subscription_id: str, concurrency: int) -> List[str]:
     """Build the ``-v key:value`` arguments for one distro's LISA run."""
     image = f"{job.publisher} {job.image} {job.sku} {job.version}"
+    names = products.get(job.product).runbook_vars
     pairs = {
         "subscription_id": subscription_id,
         "marketplace_image": image,
-        "aznfs_package_url": job.aznfs_package_url,
-        "aznfs_expected_version": job.aznfs_version,
+        names.get("package_url", "package_url"): job.package_url,
+        names.get("expected_version", "expected_version"): job.package_version,
         "keep_environment": "no",
         "concurrency": str(concurrency),
         # PHASE3_RESOURCE_GROUP pins all envs into one pre-created RG so the
@@ -98,7 +111,7 @@ def _run_lisa(job: LisaJob, subscription_id: str, concurrency: int) -> Path:
     The run log path is parsed from LISA's stdout, so concurrent distro runs
     never confuse each other's results (no "newest dir" guessing).
     """
-    cmd = ["lisa", "run", "-r", str(_BASE_RUNBOOK)] + _overrides(
+    cmd = ["lisa", "run", "-r", str(runbook_for(job))] + _overrides(
         job, subscription_id, concurrency
     )
     logger.info("[%s] starting LISA: %s", job.distro_label, " ".join(cmd))
@@ -173,7 +186,11 @@ _INFRA_RE = re.compile(
     r"|quotaexceeded|subscriptionrequeststhrottled|allocationfailed|skunotavailable"
     r"|failed to connect|connection\s+(?:refused|timed out|reset)"
     r"|ssh.*(?:timeout|timed out|authentication failed)"
-    r"|private key file not exist|no such file or directory.*environment\.log",
+    r"|private key file not exist|no such file or directory.*environment\.log"
+    # A suite's own Azure setup (identity, storage account, role assignment)
+    # failing, or the runner lacking the rights for it.
+    r"|\[setup: infra\]"
+    r"|roleassignment|principalnotfound",
     re.IGNORECASE,
 )
 
@@ -242,6 +259,17 @@ def validate_distros(
         return [f.result() for f in futures]
 
 
+def select_enabled(jobs: List[LisaJob]) -> List[LisaJob]:
+    """Drop (and log) jobs for packages Phase 3 does not create VMs for."""
+    enabled = {p.name for p in products.phase3_products()}
+    kept = [j for j in jobs if j.product in enabled]
+    skipped = [j for j in jobs if j.product not in enabled]
+    for j in skipped:
+        logger.info("[%s] %s is not enabled for Phase 3 (products.yaml phase3_enabled / "
+                    "PHASE3_PRODUCTS); not validating", j.distro_label, j.package_name)
+    return kept
+
+
 def main() -> int:
     logging.basicConfig(
         level=getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO),
@@ -288,6 +316,10 @@ def main() -> int:
     jobs = record_result.load_jobs(args.jobs_json)
     if not jobs:
         logger.warning("no jobs in %s; nothing to do.", args.jobs_json)
+        return 0
+    jobs = select_enabled(jobs)
+    if not jobs:
+        logger.info("no job is for a package enabled for Phase 3; nothing to do.")
         return 0
 
     # Optional subsetting: validate only the distros whose identity matches the

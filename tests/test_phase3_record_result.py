@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+import db_manager
 from phase3.orchestrator import record_result
 from phase3 import run_phase3
 
@@ -639,3 +640,74 @@ def test_coverage_renders_pending_publish_readably_and_keeps_its_reason(
 
     assert row["status"] == "awaiting manual publish"   # not the raw token
     assert "publish aznfs" in row["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Packages: job fields, runbook choice, per-package verdicts
+# ---------------------------------------------------------------------------
+def _afa_job(**kw):
+    base = dict(publisher="RedHat", image="RHEL", sku="96-gen2", version="9.6.2026",
+                region="eastus", arch="x86_64", distro_label="RHEL 9.6",
+                product="azfilesauth", package_version="1.0-12",
+                package_url="https://x/rhel/9/prod/Packages/a/azfilesauth-1.0-12.el9.x86_64.rpm")
+    base.update(kw)
+    return record_result.LisaJob(**base)
+
+
+def test_a_job_file_from_before_packages_loads_as_aznfs(tmp_path):
+    p = tmp_path / "jobs.json"
+    p.write_text('[{"publisher":"p","image":"i","sku":"s","version":"v","region":"r",'
+                 '"aznfs_package_url":"https://x/aznfs-0.3.458-1.x86_64.rpm",'
+                 '"aznfs_version":"0.3.458"}]')
+    job = record_result.load_jobs(str(p))[0]
+    assert (job.product, job.package_version) == ("aznfs", "0.3.458")
+    assert job.package_url.endswith("aznfs-0.3.458-1.x86_64.rpm")
+
+
+def test_each_package_runs_its_own_runbook_with_its_own_variable_names():
+    afa = run_phase3._overrides(_afa_job(), "sub", 1)
+    assert run_phase3.runbook_for(_afa_job()).name == "azfilesauth_validation.yml"
+    assert "package_url:https://x/rhel/9/prod/Packages/a/azfilesauth-1.0-12.el9.x86_64.rpm" in afa
+    assert "expected_version:1.0-12" in afa
+
+    aznfs = record_result.LisaJob(publisher="p", image="i", sku="s", version="v", region="r",
+                                  aznfs_package_url="https://x/a.rpm", aznfs_version="0.3.1")
+    assert run_phase3.runbook_for(aznfs).name == "aznfs_validation.yml"
+    assert "aznfs_expected_version:0.3.1" in run_phase3._overrides(aznfs, "sub", 1)
+
+
+def test_jobs_for_packages_not_enabled_for_phase3_are_dropped(monkeypatch):
+    aznfs = record_result.LisaJob(publisher="p", image="i", sku="s", version="v", region="r")
+    monkeypatch.delenv("PHASE3_PRODUCTS", raising=False)
+    assert run_phase3.select_enabled([aznfs, _afa_job()]) == [aznfs]
+
+    monkeypatch.setenv("PHASE3_PRODUCTS", "azfilesauth")
+    assert [j.product for j in run_phase3.select_enabled([aznfs, _afa_job()])] == ["azfilesauth"]
+
+
+def test_a_failed_suite_setup_is_retried_not_judged():
+    assert run_phase3._is_infra_failure(
+        "verify_azfilesauth_smb_mi_mount: failed. AzFilesAuthInfraError: [Setup: infra] "
+        "role assignment did not take effect within 600s")
+    assert not run_phase3._is_infra_failure("[Tier 4: mount] mount -t cifs failed")
+
+
+def test_a_package_verdict_lands_in_its_own_table(tmp_path, monkeypatch):
+    db = str(tmp_path / "m.db")
+    db_manager.initialize(db, "db/schema.sql")
+    db_manager.check_and_upsert(db, "RedHat", "RHEL", "96-gen2", "9.6.2026", "eastus",
+                                "x86_64", "yum", "RHEL 9.6")
+    monkeypatch.setattr(record_result.config, "DB_PATH", db)
+
+    assert record_result.process_job(_afa_job(lisa_passed=True)) == ("known_supported", "")
+    ident = ("RedHat", "RHEL", "96-gen2", "eastus", "x86_64")
+    afa = db_manager.get_image_record(db, *ident, product="azfilesauth")
+    assert (afa["validated"], afa["last_validated_version"], afa["verdict_source"]) == (
+        "known_supported", "1.0-12", "lisa")
+    assert db_manager.get_image_record(db, *ident)["validated"] == "unknown"   # AzNFS untouched
+
+    # A later failure of a newer build is a regression, named after the package.
+    state, reason = record_result.process_job(
+        _afa_job(package_version="1.0-13", failure_reason="[Tier 4: mount] boom"))
+    assert state == "regression" and reason.startswith(
+        "package regression: Azure Files Authenticator 1.0-13")

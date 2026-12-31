@@ -34,6 +34,7 @@ import azure_client
 import aznfs_support
 import db_manager
 import notifier
+import products
 import status_rollup
 from status_rollup import buckets_by_state
 
@@ -234,7 +235,7 @@ def dedup_backlog(records: list[dict]) -> list[dict]:
     leads because an image whose plan we cannot accept yields no result at all,
     so an older SKU that boots beats a newer one that does not.
     """
-    chosen: dict[tuple[str, str], dict] = {}
+    chosen: dict[tuple, dict] = {}
     for r in records:
         # Skip restricted offers (e.g. advanced-sla) the subscription cannot
         # deploy -- mirrors the marketplace-scan filter so a re-armed backlog
@@ -242,7 +243,10 @@ def dedup_backlog(records: list[dict]) -> list[dict]:
         haystack = (r.get("image", "") + " " + r.get("sku", "")).lower()
         if any(p in haystack for p in config.EXCLUDED_OFFER_SUBSTRINGS):
             continue
-        key = (r.get("distro_label", ""), r.get("architecture", ""))
+        # Images of one release that packages support differently (SLES 15 SP5
+        # vs SP6, both labelled "SLES 15") each get a representative, so no
+        # package is handed only an image outside its matrix.
+        key = (r.get("distro_label", ""), r.get("architecture", ""), support_signature(r))
         cur = chosen.get(key)
         if cur is None or aznfs_support.is_preferred_image(
                 r, cur, db_manager.version_tuple):
@@ -255,6 +259,26 @@ def dedup_backlog(records: list[dict]) -> list[dict]:
             r.get("architecture", ""),
         ),
     )
+
+
+def support_signature(row: dict) -> tuple[str, ...]:
+    """Names of the enabled packages whose matrix covers this image."""
+    return tuple(p.name for p in aznfs_support.supporting_products(row))
+
+
+def unvalidated_for_any(records_by_product: dict[str, list[dict]]) -> list[dict]:
+    """Images still 'unknown' for at least one package that supports them.
+
+    ``records_by_product`` maps each package name to every image row carrying
+    that package's verdict. Rows come back in the first package's order.
+    """
+    wanted: set = set()
+    for name, rows in records_by_product.items():
+        for r in rows:
+            if r.get("validated") == "unknown" and aznfs_support.row_supported(r, name):
+                wanted.add(r.get("id"))
+    first = next(iter(records_by_product.values()), [])
+    return [r for r in first if r.get("id") in wanted]
 
 
 def best_images_for_changed(changed: list[dict], all_records: list[dict]) -> list[dict]:
@@ -285,16 +309,18 @@ def format_phase2_input(records: list[dict]) -> list[dict]:
     Keep all existing fields used by Phase 2, but rename ``validated`` to
     ``validation_status`` in the JSON artifact.
 
-    This is also where the AzNFS support matrix is enforced: every byte Phase 2
-    receives is built here, so filtering at this one point means Phase 2 can
-    simply validate whatever it is handed. Releases AzNFS does not publish for
-    are still scanned, stored and reported -- they are just never handed over,
-    because a missing package there is expected rather than a finding.
+    This is also where the packages' support matrices are enforced: every byte
+    Phase 2 receives is built here, so filtering at this one point means Phase 2
+    can simply validate whatever it is handed. A release no validated package
+    publishes for is still scanned, stored and reported -- it is just never
+    handed over, because a missing package there is expected rather than a
+    finding. ``validation_status`` is AzNFS's state; Phase 2 reads every other
+    package's state from the DB.
     """
     out: list[dict] = []
     skipped = 0
     for r in records:
-        if not aznfs_support.is_supported_distro(r.get("distro_label", "")):
+        if not aznfs_support.is_supported_by_any(r):
             skipped += 1
             continue
         row = dict(r)
@@ -549,14 +575,16 @@ def main() -> int:
                 )
             all_records = _exclude_distros(db_manager.get_all_records(config.DB_PATH))
 
-    # "To validate" means exactly that: a release outside the AzNFS support
-    # matrix is never handed to Phase 2, so counting it here would report a
-    # backlog that no run can ever burn down.
-    unvalidated_records = [
-        r for r in all_records
-        if r.get("validated") == "unknown"
-        and aznfs_support.is_supported_distro(r.get("distro_label", ""))
-    ]
+    # "To validate" means exactly that: a release outside every package's
+    # support matrix is never handed to Phase 2, so counting it here would
+    # report a backlog that no run can ever burn down. A release counts while
+    # any package that supports it has not validated it yet.
+    records_by_product = {
+        p.name: all_records if p.is_legacy
+        else _exclude_distros(db_manager.get_all_records(config.DB_PATH, p.name))
+        for p in products.enabled()
+    }
+    unvalidated_records = unvalidated_for_any(records_by_product)
     distro_rollup = rollup_by_distro(unvalidated_records)
     logger.info(
         "Distros to validate: %d unvalidated release(s) collapsed from "
@@ -627,11 +655,17 @@ def main() -> int:
     # known_unsupported / pending_publish / unknown). The other ~29 daily runs
     # stay silent. Using the first run of the month (not strictly the 1st) means
     # a missed run on the 1st still sends on the next run.
+    # One reminder per package, each grouped by that package's verdicts.
     current_month = datetime.now(timezone.utc).strftime("%Y-%m")
     if db_manager.get_meta(config.DB_PATH, "last_monthly_reminder") != current_month:
-        buckets = buckets_by_state(all_records)
-        if buckets:
-            notifier.send_monthly_reminder(buckets)
+        sent = False
+        for product in products.enabled():
+            rows = records_by_product.get(product.name, [])
+            buckets = buckets_by_state(rows, product=product.name)
+            if buckets:
+                notifier.send_monthly_reminder(buckets, package=product.display_name)
+                sent = True
+        if sent:
             db_manager.set_meta(config.DB_PATH, "last_monthly_reminder", current_month)
             logger.info("Monthly reminder sent for %s.", current_month)
 

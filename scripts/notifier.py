@@ -63,7 +63,7 @@ def send_phase1_summary(
     new_distros: list[dict],
     recipients: Iterable[str] | None = None,
 ) -> None:
-    """Phase 1 notification: NEW distro releases that need AzNFS validation.
+    """Phase 1 notification: NEW distro releases that need package validation.
 
     Reports at the distro-release granularity only ΓÇö the cut-down list. The
     underlying SKU / version / region / architecture churn is deliberately not
@@ -83,7 +83,7 @@ def send_phase1_summary(
     subject = f"[AzFilesAutoPackager] {n} new distro release(s) need validation"
 
     plain = (
-        f"{n} new distro release(s) need AzNFS validation "
+        f"{n} new distro release(s) need validation by at least one package "
         f"(collapsed from marketplace SKUs; sku/version/region/architecture are "
         f"not part of a distro's identity):\n\n"
         f"{_distro_plain(new_distros)}"
@@ -93,7 +93,7 @@ def send_phase1_summary(
         f"<h3 style='font-family:Segoe UI,sans-serif'>Distro releases to validate "
         f"<span style='color:#888;font-weight:normal'>({n})</span></h3>"
         f"<p style='font-family:Segoe UI,sans-serif;color:#555'>"
-        f"New OS releases discovered on the marketplace ΓÇö the unit AzNFS validates. "
+        f"New OS releases discovered on the marketplace ΓÇö the unit the pipeline validates. "
         f"SKU / version / region / architecture are collapsed (shown as counts).</p>"
         f"{_distro_rows_html(new_distros)}"
     )
@@ -170,8 +170,12 @@ def _sku_list_html(skus: list[dict]) -> str:
 def send_monthly_reminder(
     buckets: dict[str, list[dict]],
     recipients: Iterable[str] | None = None,
+    package: str = "AzNFS",
 ) -> None:
     """Monthly reminder: every tracked distro release, grouped by validation state.
+
+    ``package`` names the validated package whose states ``buckets`` holds; one
+    reminder is sent per package.
 
     Four groups — known_supported / known_unsupported / pending_publish / unknown.
     ``buckets`` maps each state key to a distro-rollup list (one entry per OS
@@ -195,8 +199,9 @@ def send_monthly_reminder(
     # otherwise read as a permanent "0 awaiting publish" in every subject.
     pending = counts.get("pending_publish", 0)
     pending_subject = f", {pending} awaiting publish" if pending else ""
+    package_tag = "" if package == "AzNFS" else f" ({package})"
     subject = (
-        f"[AzFilesAutoPackager] Monthly reminder: "
+        f"[AzFilesAutoPackager] Monthly reminder{package_tag}: "
         f"{counts['known_supported']} supported, "
         f"{counts['known_unsupported']} unsupported"
         f"{pending_subject}, "
@@ -205,7 +210,7 @@ def send_monthly_reminder(
 
     plain_parts = [
         f"Monthly snapshot of all distro releases tracked by AzFilesAutoPackager "
-        f"({total_distros} release(s) across {total_skus} SKU(s)), grouped by AzNFS "
+        f"({total_distros} release(s) across {total_skus} SKU(s)), grouped by {package} "
         f"validation state:",
         "",
     ]
@@ -257,7 +262,7 @@ def send_monthly_reminder(
         f"<span style='color:#888;font-weight:normal'>({total_distros})</span></h3>"
         f"<p style='font-family:Segoe UI,sans-serif;color:#555'>"
         f"All distro releases currently tracked by AzFilesAutoPackager, grouped by "
-        f"AzNFS validation state. This is a once-a-month snapshot ΓÇö daily scans with "
+        f"{html.escape(package)} validation state. This is a once-a-month snapshot ΓÇö daily scans with "
         f"nothing new stay silent.</p>"
         f"{sections}"
     )
@@ -406,6 +411,20 @@ def _summary_table_html(title: str, columns: list[tuple[str, str]], rows: list[d
     )
 
 
+MULTI_PACKAGE_TAG = "AzFiles packages"
+
+
+def _packages_tag(rows: list[dict]) -> str:
+    """Subject tag naming the package a run reported on.
+
+    Rows carry the package display name under ``product``; rows without one
+    predate packages and are AzNFS. Several packages share a generic tag, and
+    the tables then gain a Package column.
+    """
+    names = {r.get("product") or "AzNFS" for r in rows} or {"AzNFS"}
+    return names.pop() if len(names) == 1 else MULTI_PACKAGE_TAG
+
+
 def send_phase2_summary(
     processed: int,
     to_phase3: list[dict] | None = None,
@@ -431,8 +450,9 @@ def send_phase2_summary(
     unsupported = unsupported or []
     errors = errors or []
 
+    tag = _packages_tag(to_phase3 + trusted + pending_publish + unsupported)
     subject = (
-        f"[AzNFS Phase 2] run summary: {len(to_phase3)} to Phase 3, "
+        f"[{tag} Phase 2] run summary: {len(to_phase3)} to Phase 3, "
         f"{len(trusted)} trusted, {len(pending_publish)} pending publish, "
         f"{len(unsupported)} known_unsupported"
     )
@@ -444,12 +464,15 @@ def send_phase2_summary(
             "  - " + " | ".join(f"{k}={r.get(k, '')}" for k in keys) for r in rows
         )
 
+    multi = tag == MULTI_PACKAGE_TAG
+    pkg_key = ["product"] if multi else []
+    pkg_col = [("product", "Package")] if multi else []
     plain = (
         f"Phase 2 processed {processed} image(s).\n\n"
-        f"a) Handed to Phase 3 ({len(to_phase3)}):\n{_plain(to_phase3, ['label', 'arch', 'url'])}\n\n"
-        f"b) Already validated on prod, trusted ({len(trusted)}):\n{_plain(trusted, ['label', 'arch'])}\n\n"
-        f"c) Pending manual publish ({len(pending_publish)}):\n{_plain(pending_publish, ['label', 'arch', 'reason'])}\n\n"
-        f"d) Marked known_unsupported ({len(unsupported)}):\n{_plain(unsupported, ['label', 'arch', 'reason'])}"
+        f"a) Handed to Phase 3 ({len(to_phase3)}):\n{_plain(to_phase3, pkg_key + ['label', 'arch', 'url'])}\n\n"
+        f"b) Already validated on prod, trusted ({len(trusted)}):\n{_plain(trusted, pkg_key + ['label', 'arch'])}\n\n"
+        f"c) Pending manual publish ({len(pending_publish)}):\n{_plain(pending_publish, pkg_key + ['label', 'arch', 'reason'])}\n\n"
+        f"d) Marked known_unsupported ({len(unsupported)}):\n{_plain(unsupported, pkg_key + ['label', 'arch', 'reason'])}"
         + (
             "\n\ne) Orchestrator errors (" + str(len(errors)) + "):\n"
             + "\n".join(f"  - {lbl}: {reason}" for lbl, reason in errors)
@@ -466,22 +489,22 @@ def send_phase2_summary(
         f"<b>{len(unsupported)}</b> known_unsupported.</p>"
         + _summary_table_html(
             f"a) Handed to Phase 3 ({len(to_phase3)})",
-            [("label", "Distro"), ("arch", "Arch"), ("url", "AzNFS package URL")],
+            pkg_col + [("label", "Distro"), ("arch", "Arch"), ("url", "Package URL" if multi else f"{tag} package URL")],
             to_phase3,
         )
         + _summary_table_html(
             f"b) Already validated on prod, trusted ({len(trusted)})",
-            [("label", "Distro"), ("arch", "Arch")],
+            pkg_col + [("label", "Distro"), ("arch", "Arch")],
             trusted,
         )
         + _summary_table_html(
             f"c) Pending manual publish ({len(pending_publish)})",
-            [("label", "Distro"), ("arch", "Arch"), ("reason", "Reason")],
+            pkg_col + [("label", "Distro"), ("arch", "Arch"), ("reason", "Reason")],
             pending_publish,
         )
         + _summary_table_html(
             f"d) Marked known_unsupported ({len(unsupported)})",
-            [("label", "Distro"), ("arch", "Arch"), ("reason", "Reason")],
+            pkg_col + [("label", "Distro"), ("arch", "Arch"), ("reason", "Reason")],
             unsupported,
         )
         + (
